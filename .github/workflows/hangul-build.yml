@@ -1,0 +1,183 @@
+name: Hangul lyrics build
+
+# Builds 04pril/Laya's latest release with this fork's hangul-lyrics branch
+# merged in, signs it with this fork's own key and publishes it as a release
+# here — the release the app's update check reads.
+#
+# Runs when main changes, every six hours (to pick up a new 04pril release or
+# a new hangul-lyrics commit), or by hand from the Actions tab. A run with
+# nothing new to build stops after the first step.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if nothing changed
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hangul-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: 04pril/Laya
+  FEATURE_BRANCH: hangul-lyrics
+
+jobs:
+  decide:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      upstream_tag: ${{ steps.decide.outputs.upstream_tag }}
+      feature_sha: ${{ steps.decide.outputs.feature_sha }}
+      marker: ${{ steps.decide.outputs.marker }}
+    steps:
+      - name: Anything new?
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force == true }}
+        run: |
+          set -euo pipefail
+          upstream_tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          feature_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$FEATURE_BRANCH" --jq .sha)
+          # Written into every release; a release already carrying it means nothing changed.
+          marker="기준: $UPSTREAM $upstream_tag · $FEATURE_BRANCH ${feature_sha:0:12}"
+          last=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .body 2>/dev/null || true)
+          build=true
+          if [ "$FORCE" != "true" ] && grep -qF -- "$marker" <<<"$last"; then build=false; fi
+          {
+            echo "build=$build"
+            echo "upstream_tag=$upstream_tag"
+            echo "feature_sha=$feature_sha"
+            echo "marker=$marker"
+          } >> "$GITHUB_OUTPUT"
+          echo "$marker -> build=$build"
+
+  build:
+    needs: decide
+    if: needs.decide.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the 04pril release
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.decide.outputs.upstream_tag }}
+          fetch-depth: 0
+
+      - name: Check out this fork's signing key
+        uses: actions/checkout@v4
+        with:
+          path: .fork-ci
+          sparse-checkout: .github/signing
+
+      - name: Merge the hangul-lyrics branch
+        env:
+          FEATURE_SHA: ${{ needs.decide.outputs.feature_sha }}
+        run: |
+          set -euo pipefail
+          echo ".fork-ci/" >> .git/info/exclude
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --no-tags "https://github.com/$GITHUB_REPOSITORY.git" "$FEATURE_SHA"
+          if ! git merge --no-edit FETCH_HEAD; then
+            git diff --name-only --diff-filter=U
+            echo "::error::The new 04pril release conflicts with hangul-lyrics; the branch needs updating."
+            exit 1
+          fi
+
+      - name: Version and update address
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          name=$(sed -n 's/^extra\["layaVersionName"\] = "\(.*\)"$/\1/p' build.gradle.kts)
+          code=$(sed -n 's/^extra\["layaVersionCode"\] = \([0-9]*\)$/\1/p' build.gradle.kts)
+          if [ -z "$name" ] || [ -z "$code" ]; then
+            echo "::error::Version lines not found in build.gradle.kts"; exit 1
+          fi
+          # 1.9.7 -> 1.9.7.1, 1.9.7.2, ...: always newer to the app's update check,
+          # and the version code (code * 1000 + n) only ever grows.
+          n=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq "[.[] | select(.tag_name | startswith(\"v$name.\"))] | length")
+          n=$((n + 1))
+          version="$name.$n"
+          sed -i "s/^extra\[\"layaVersionName\"\] = \".*\"$/extra[\"layaVersionName\"] = \"$version\"/" build.gradle.kts
+          sed -i "s/^extra\[\"layaVersionCode\"\] = [0-9]*$/extra[\"layaVersionCode\"] = $((code * 1000 + n))/" build.gradle.kts
+          sed -i "s/^extra\[\"layaBetaSuffix\"\] = \".*\"$/extra[\"layaBetaSuffix\"] = \"\"/" build.gradle.kts
+          checker=app/src/main/java/com/music/laya/data/AppUpdateChecker.kt
+          if ! grep -q 'api.github.com/repos/[^/]*/Laya/releases/latest' "$checker"; then
+            echo "::error::Update address not found in $checker"; exit 1
+          fi
+          sed -i "s#api.github.com/repos/[^/]*/Laya/releases/latest#api.github.com/repos/$GITHUB_REPOSITORY/releases/latest#" "$checker"
+          grep -n 'releases/latest' "$checker"
+          grep -n '^extra\["laya' build.gradle.kts
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Without the secret the build still runs, as a check, but nothing is published.
+      - name: Signing key
+        id: signing
+        env:
+          SIGNING_PASSWORD: ${{ secrets.LAYA_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SIGNING_PASSWORD" ]; then
+            echo "::warning::No LAYA_SIGNING_PASSWORD secret (Settings > Secrets and variables > Actions): building unsigned, publishing nothing."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in .fork-ci/.github/signing/laya-hangul.jks.enc -out laya-hangul.jks -pass env:SIGNING_PASSWORD
+          printf 'storeFile=laya-hangul.jks\nstorePassword=%s\nkeyAlias=laya\nkeyPassword=%s\n' \
+            "$SIGNING_PASSWORD" "$SIGNING_PASSWORD" > keystore.properties
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - run: chmod +x gradlew
+
+      - name: Hangul pronunciation tests
+        run: ./gradlew :shared:jvmTest --tests 'com.music.laya.data.lyrics.HangulPronunciationTest'
+
+      - name: Build the signed APK
+        run: ./gradlew :app:assembleProdRelease
+
+      - name: Publish the release
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          UPSTREAM_TAG: ${{ needs.decide.outputs.upstream_tag }}
+          MARKER: ${{ needs.decide.outputs.marker }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp app/build/outputs/apk/prod/release/app-prod-arm64-v8a-release.apk "dist/Laya-$VERSION-android-arm64-v8a.apk"
+          (cd dist && sha256sum -- *.apk | tee SHA256SUMS)
+          upstream_notes=$(gh api "repos/$UPSTREAM/releases/tags/$UPSTREAM_TAG" --jq .body 2>/dev/null || true)
+          {
+            echo "04pril/Laya $UPSTREAM_TAG에 한글 발음 가사 기능을 더한 빌드입니다."
+            echo
+            if [ -n "$upstream_notes" ]; then echo "$upstream_notes"; echo; fi
+            echo "$MARKER"
+          } > notes.md
+          gh release create "v$VERSION" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Laya $VERSION · 한글 발음" \
+            --notes-file notes.md
