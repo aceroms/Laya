@@ -113,11 +113,13 @@ object HangulLyrics {
     // Respelling lyrics needs no reasoning. The current Flash behind the
     // -latest alias (3.8) thinks at "medium" unless told otherwise, cannot go
     // below "low", and took over 30 seconds for one song even at "low".
-    // 3.6 Flash takes "minimal". It comes first; a model Google no longer
-    // serves, or a setting it does not take, moves on to the next for the
-    // rest of the run.
+    // 3.6 Flash takes "minimal"; 3.5 Flash-Lite thinks minimally by default
+    // and is the quickest. A model Google no longer serves, a setting it does
+    // not take, or one that has let a request time out moves on to the next
+    // for the rest of the run.
     private val MODELS = listOf(
         GeminiModel("gemini-3.6-flash", "minimal"),
+        GeminiModel("gemini-3.5-flash-lite", null),
         GeminiModel(LATEST_MODEL, "low"),
         GeminiModel(LATEST_MODEL, null),
     )
@@ -127,9 +129,19 @@ object HangulLyrics {
 
     // Small requests, a few at a time: one bad line count costs only its own
     // chunk, and a long song is not one long wait.
-    private const val MAX_LINES_PER_REQUEST = 40
+    private const val MAX_LINES_PER_REQUEST = 15
     private const val PARALLEL_REQUESTS = 3
-    private const val REQUEST_TIMEOUT_MS = 60_000L
+    private const val REQUEST_TIMEOUT_MS = 45_000L
+
+    // A chunk gives up after this many models have timed out or answered
+    // something unusable for it.
+    private const val MAX_MISSES_PER_CHUNK = 2
+
+    // An answer is a few dozen tokens a line. The cap is far above that, and
+    // stops a model that has started repeating itself long before the
+    // timeout, so the log can show what it was writing.
+    private const val OUTPUT_TOKENS_BASE = 1024
+    private const val OUTPUT_TOKENS_PER_LINE = 100
     private const val STORE_VERSION = 1
     private const val TAG = "HangulLyrics"
     private const val MAX_LOGGED_WORDS = 20
@@ -447,6 +459,7 @@ object HangulLyrics {
                     put("type", "ARRAY")
                     putJsonObject("items") { put("type", "STRING") }
                 }
+                put("maxOutputTokens", OUTPUT_TOKENS_BASE + OUTPUT_TOKENS_PER_LINE * lines.size)
                 model.thinkingLevel?.let { level ->
                     putJsonObject("thinkingConfig") { put("thinkingLevel", level) }
                 }
@@ -468,24 +481,42 @@ object HangulLyrics {
      * down [MODELS] from [firstModel]: a model Google does not serve (404) or
      * a setting it does not take (400) is skipped for the rest of the run;
      * one that is busy or out of quota for the moment (429, 5xx) only for
-     * this chunk. No answer at all (timeout, offline) ends it: another model
-     * is behind the same connection.
+     * this chunk. A timeout (for the run) or an unusable answer (for this
+     * chunk) moves on too, [MAX_MISSES_PER_CHUNK] times at most; any other
+     * failure to connect ends it, as another model is behind the same
+     * connection.
      */
     private suspend fun askGemini(trackId: String, key: String, lines: List<String>): GeminiAnswer {
         val started = MonotonicClock.nowMs()
         var lastProblem = GeminiProblem.Failed
+        var misses = 0
         var index = firstModel
         while (index < MODELS.size) {
             val model = MODELS[index]
+            val asked = MonotonicClock.nowMs()
             var failure: String? = null
             val response = call(geminiRequest(model, key, lines)) { failure = it }
-            val elapsed = MonotonicClock.nowMs() - started
+            val elapsed = MonotonicClock.nowMs() - asked
             if (response == null) {
-                TrackLog.w(TAG, "Gemini ${model.name}: no answer after ${elapsed}ms: ${failure ?: "unknown"}", about = trackId)
-                return GeminiAnswer.Problem(GeminiProblem.Failed)
+                val reason = failure ?: "unknown"
+                TrackLog.w(TAG, "Gemini ${model.name}: no answer after ${elapsed}ms: $reason", about = trackId)
+                val timedOut = "timeout" in reason.lowercase() || "timed out" in reason.lowercase()
+                if (!timedOut || ++misses >= MAX_MISSES_PER_CHUNK || index == MODELS.lastIndex) {
+                    return GeminiAnswer.Problem(GeminiProblem.Failed)
+                }
+                firstModel = minOf(MODELS.lastIndex, maxOf(firstModel, index + 1))
+                index++
+                continue
             }
             val problem = problemOf(response)
-                ?: return readAnswer(trackId, model, response, lines.size, elapsed)
+            if (problem == null) {
+                val answer = readAnswer(trackId, model, response, lines.size, elapsed)
+                val unusable = answer is GeminiAnswer.Problem && answer.problem == GeminiProblem.Failed
+                if (!unusable || ++misses >= MAX_MISSES_PER_CHUNK || index == MODELS.lastIndex) return answer
+                TrackLog.d(TAG, "Gemini: asking the next model for this chunk", about = trackId)
+                index++
+                continue
+            }
             val why = "HTTP ${response.code} ${errorSummary(response)}"
             val skipForRun = response.code == 404 ||
                 (response.code == 400 && problem != GeminiProblem.KeyRejected) ||
@@ -502,7 +533,7 @@ object HangulLyrics {
             lastProblem = problem
             index++
         }
-        TrackLog.w(TAG, "Gemini: every model refused ($lastProblem)", about = trackId)
+        TrackLog.w(TAG, "Gemini: every model refused ($lastProblem) after ${MonotonicClock.nowMs() - started}ms", about = trackId)
         return GeminiAnswer.Problem(lastProblem)
     }
 
@@ -514,8 +545,14 @@ object HangulLyrics {
         elapsed: Long,
     ): GeminiAnswer {
         var finish: String? = null
+        var tokens = ""
+        var written = ""
         val texts = runCatching {
             val root = json.parseToJsonElement(response.text()) as JsonObject
+            (root["usageMetadata"] as? JsonObject)?.let { usage ->
+                fun count(name: String) = (usage[name] as? JsonPrimitive)?.contentOrNull ?: "0"
+                tokens = " (thinking ${count("thoughtsTokenCount")}, answer ${count("candidatesTokenCount")} tokens)"
+            }
             if ((root["promptFeedback"] as? JsonObject)?.get("blockReason") != null) {
                 TrackLog.w(TAG, "Gemini ${model.name} blocked the prompt after ${elapsed}ms", about = trackId)
                 return GeminiAnswer.Problem(GeminiProblem.Blocked)
@@ -541,17 +578,25 @@ object HangulLyrics {
                 .removePrefix("```")
                 .removeSuffix("```")
                 .trim()
+            written = text
             json.decodeFromString(ListSerializer(String.serializer()), text)
         }.getOrNull()
         if (texts == null) {
-            TrackLog.w(TAG, "Gemini ${model.name}: unreadable answer (finish=${finish ?: "?"}) after ${elapsed}ms", about = trackId)
+            // Its start and end show whether it looped, wandered off or was cut short.
+            val shape = if (written.length <= 160) written else written.take(80) + " … " + written.takeLast(80)
+            TrackLog.w(
+                TAG,
+                "Gemini ${model.name}: unreadable answer (finish=${finish ?: "?"}, ${written.length} chars) " +
+                    "after ${elapsed}ms$tokens: ${shape.replace('\n', ' ')}",
+                about = trackId,
+            )
             return GeminiAnswer.Problem(GeminiProblem.Failed)
         }
         if (texts.size != expected) {
             TrackLog.w(TAG, "Gemini ${model.name}: ${texts.size} lines back for $expected after ${elapsed}ms", about = trackId)
             return GeminiAnswer.Problem(GeminiProblem.Failed)
         }
-        TrackLog.d(TAG, "Gemini ${model.name}: $expected lines in ${elapsed}ms", about = trackId)
+        TrackLog.d(TAG, "Gemini ${model.name}: $expected lines in ${elapsed}ms$tokens", about = trackId)
         return GeminiAnswer.Texts(texts.map(String::trim))
     }
 
