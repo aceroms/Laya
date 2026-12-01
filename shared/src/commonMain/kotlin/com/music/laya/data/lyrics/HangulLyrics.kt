@@ -356,22 +356,26 @@ object HangulLyrics {
         }
     }
 
-    private suspend fun write(key: String, value: Saved) = withContext(ioDispatcher) {
-        storeMutex.withLock {
-            val directory = storeDir ?: return@withLock
-            val temporary = directory / "$key.tmp"
-            runCatching {
-                fs.createDirectories(directory)
-                GzipSink(fs.sink(temporary)).buffer().use { it.writeUtf8(json.encodeToString(value)) }
-                fs.atomicMove(temporary, directory / "$key.json.gz")
-            }.onFailure { runCatching { fs.delete(temporary) } }
+    private suspend fun write(key: String, value: Saved) {
+        withContext(ioDispatcher) {
+            storeMutex.withLock {
+                val directory = storeDir ?: return@withLock
+                val temporary = directory / "$key.tmp"
+                runCatching {
+                    fs.createDirectories(directory)
+                    GzipSink(fs.sink(temporary)).buffer().use { it.writeUtf8(json.encodeToString(value)) }
+                    fs.atomicMove(temporary, directory / "$key.json.gz")
+                }.onFailure { runCatching { fs.delete(temporary) } }
+            }
         }
     }
 
-    private suspend fun delete(key: String) = withContext(ioDispatcher) {
-        storeMutex.withLock {
-            val file = storeDir?.let { it / "$key.json.gz" } ?: return@withLock
-            runCatching { fs.delete(file) }
+    private suspend fun delete(key: String) {
+        withContext(ioDispatcher) {
+            storeMutex.withLock {
+                val file = storeDir?.let { it / "$key.json.gz" } ?: return@withLock
+                runCatching { fs.delete(file) }
+            }
         }
     }
 
@@ -385,10 +389,12 @@ object HangulLyrics {
     }
 
     /** Forgets every saved pronunciation. */
-    suspend fun clear() = withContext(ioDispatcher) {
-        storeMutex.withLock {
-            val directory = storeDir?.takeIf { fs.exists(it) } ?: return@withLock
-            runCatching { fs.list(directory).forEach { fs.delete(it) } }
+    suspend fun clear() {
+        withContext(ioDispatcher) {
+            storeMutex.withLock {
+                val directory = storeDir?.takeIf { fs.exists(it) } ?: return@withLock
+                runCatching { fs.list(directory).forEach { fs.delete(it) } }
+            }
         }
     }
 }
