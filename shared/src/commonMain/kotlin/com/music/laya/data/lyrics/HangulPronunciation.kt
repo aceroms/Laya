@@ -46,8 +46,16 @@ object HangulPronunciation {
      * [romanized] (the Latin romanization of [original]) with its romaji or
      * pinyin words respelled in Hangul. Words [original] itself wrote in Latin
      * letters stay as they are, as does punctuation and spacing.
+     *
+     * Words that are neither — not in the original, yet not readable as romaji
+     * or pinyin — also stay in Latin letters, and are added to [unread].
      */
-    fun fromRomanized(original: String, romanized: String, language: Language): String {
+    fun fromRomanized(
+        original: String,
+        romanized: String,
+        language: Language,
+        unread: MutableCollection<String>? = null,
+    ): String {
         val ownLatin = HashSet<String>()
         forEachWord(original) { word -> ownLatin += word.lowercase() }
         val out = StringBuilder(romanized.length)
@@ -66,6 +74,9 @@ object HangulPronunciation {
                 when (language) {
                     Language.Japanese -> romaji(word)
                     Language.Chinese -> pinyin(word)
+                } ?: run {
+                    unread?.add(word)
+                    null
                 }
             }
             out.append(spelled ?: word)

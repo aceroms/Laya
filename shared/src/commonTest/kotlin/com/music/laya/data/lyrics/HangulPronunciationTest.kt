@@ -109,4 +109,15 @@ class HangulPronunciationTest {
         assertEquals(Language.Chinese, HangulPronunciation.languageOf("zh-CN"))
         assertNull(HangulPronunciation.languageOf("ko"))
     }
+
+    @Test
+    fun wordsTheRulesCannotReadAreReported() {
+        val unread = mutableListOf<String>()
+        assertEquals(
+            "키미 xyz baby",
+            HangulPronunciation.fromRomanized("君 baby", "Kimi xyz baby", Language.Japanese, unread),
+        )
+        // "baby" is the original's own English, not something the rules missed.
+        assertEquals(listOf("xyz"), unread)
+    }
 }

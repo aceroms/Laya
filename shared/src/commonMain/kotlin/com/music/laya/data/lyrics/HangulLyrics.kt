@@ -1,5 +1,7 @@
 package com.music.laya.data.lyrics
 
+import com.music.laya.data.MonotonicClock
+import com.music.laya.data.TrackLog
 import com.music.laya.data.lyrics.HangulPronunciation.Language
 import com.music.laya.platform.HttpException
 import com.music.laya.platform.HttpRequest
@@ -7,8 +9,13 @@ import com.music.laya.platform.HttpResponse
 import com.music.laya.platform.NetHttp
 import com.music.laya.platform.ioDispatcher
 import com.music.laya.platform.sha256
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
@@ -86,8 +93,21 @@ object HangulLyrics {
     // model version never breaks this.
     private const val MODEL = "gemini-flash-latest"
     private const val MODEL_URL = "https://generativelanguage.googleapis.com/v1beta/models/$MODEL"
-    private const val MAX_LINES_PER_REQUEST = 120
+    // Small requests, a few at a time: a whole song in one request took the
+    // model long enough to run into the timeout, and one bad line count costs
+    // only its own chunk.
+    private const val MAX_LINES_PER_REQUEST = 40
+    private const val PARALLEL_REQUESTS = 3
+    private const val REQUEST_TIMEOUT_MS = 60_000L
+
+    // Respelling lyrics needs no reasoning, and the Flash models' default
+    // ("medium") spent most of a request thinking. "low" is the lowest level
+    // every Gemini 3 Flash takes; a model that refuses it is asked again
+    // without one (see askGemini).
+    private const val THINKING_LEVEL = "low"
     private const val STORE_VERSION = 1
+    private const val TAG = "HangulLyrics"
+    private const val MAX_LOGGED_WORDS = 20
 
     private val json = Json { ignoreUnknownKeys = true }
     private val storeMutex = Mutex()
@@ -138,11 +158,36 @@ object HangulLyrics {
 
         val order = if (geminiFirst) listOf(Method.Gemini, Method.Rule) else listOf(Method.Rule, Method.Gemini)
         var problem: GeminiProblem? = null
+        // Made at most once: it is both a method of its own and what fills the
+        // lines Gemini left unread.
+        var ruleTried = false
+        var ruleTexts: List<String>? = null
+        suspend fun rule(): List<String>? {
+            if (!ruleTried) {
+                ruleTried = true
+                ruleTexts = byRule(trackId, lines, slots, targetLanguageTag)
+            }
+            return ruleTexts
+        }
         for (method in order) {
             val texts = when (method) {
-                Method.Rule -> byRule(trackId, lines, slots, targetLanguageTag)
-                Method.Gemini -> when (val answer = byGemini(geminiKey, slots, wanted)) {
-                    is GeminiAnswer.Texts -> answer.texts
+                Method.Rule -> rule()
+                Method.Gemini -> when (val answer = byGemini(trackId, geminiKey, slots, wanted)) {
+                    is GeminiAnswer.Texts -> if (answer.unfinished.isEmpty()) {
+                        answer.texts
+                    } else {
+                        // A line or two still in kana or kanji does not throw the rest away.
+                        val fill = rule()
+                        TrackLog.d(
+                            TAG,
+                            "Gemini left ${answer.unfinished.size} line(s) unread; " +
+                                if (fill != null) "the rules filled them" else "kept as Gemini wrote them",
+                            about = trackId,
+                        )
+                        answer.texts.mapIndexed { index, text ->
+                            if (fill != null && index in answer.unfinished) fill[index] else text
+                        }
+                    }
                     is GeminiAnswer.Problem -> {
                         problem = answer.problem
                         null
@@ -179,11 +224,21 @@ object HangulLyrics {
         targetLanguageTag: String,
     ): List<String>? {
         val latin = LyricsTranslation.romanize(trackId, lines, targetLanguageTag)
-            as? LyricsTranslation.RomanizationResult.Romanized ?: return null
+            as? LyricsTranslation.RomanizationResult.Romanized
+        if (latin == null) {
+            TrackLog.w(TAG, "rules: no Latin romanization to respell", about = trackId)
+            return null
+        }
         val romanized = LyricsTranslation.flatten(latin.lines)
-        if (romanized.size != slots.size) return null
+        if (romanized.size != slots.size) {
+            TrackLog.w(TAG, "rules: romanization has ${romanized.size} lines for ${slots.size}", about = trackId)
+            return null
+        }
         val songLanguage = HangulPronunciation.languageOf(latin.sourceLanguage)
-        return slots.mapIndexed { index, slot ->
+        // Words the rules could not read and the original did not write in
+        // Latin letters: what the log needs to show when a line stays in Latin.
+        val unread = LinkedHashSet<String>()
+        val texts = slots.mapIndexed { index, slot ->
             val original = slot.text
             when {
                 HangulPronunciation.needsHangul(original) -> {
@@ -193,35 +248,74 @@ object HangulLyrics {
                     } else {
                         songLanguage ?: Language.Japanese
                     }
-                    HangulPronunciation.fromRomanized(original, romanized[index].text, language)
+                    HangulPronunciation.fromRomanized(original, romanized[index].text, language, unread)
                 }
                 HangulPronunciation.hasOtherScript(original) -> romanized[index].text
                 else -> original
             }
         }
+        TrackLog.d(
+            TAG,
+            buildString {
+                append("rules: ${slots.size} lines from '${latin.sourceLanguage}' romanization")
+                if (unread.isNotEmpty()) {
+                    append("; left in Latin letters: ")
+                    append(unread.take(MAX_LOGGED_WORDS).joinToString(", "))
+                    if (unread.size > MAX_LOGGED_WORDS) append(" …(+${unread.size - MAX_LOGGED_WORDS})")
+                }
+            },
+            about = trackId,
+        )
+        return texts
     }
 
     // ---------------------------------------------------------------- gemini
 
     private sealed interface GeminiAnswer {
-        data class Texts(val texts: List<String>) : GeminiAnswer
+        /**
+         * One text per slot. [unfinished] are the slots Gemini answered blank
+         * or still in kana or kanji, for the rules to fill.
+         */
+        data class Texts(val texts: List<String>, val unfinished: Set<Int> = emptySet()) : GeminiAnswer
         data class Problem(val problem: GeminiProblem) : GeminiAnswer
     }
 
     private suspend fun byGemini(
+        trackId: String,
         key: String,
         slots: List<LyricsTranslation.TextSlot>,
         wanted: List<Int>,
     ): GeminiAnswer {
         if (key.isBlank()) return GeminiAnswer.Problem(GeminiProblem.NoKey)
+        val started = MonotonicClock.nowMs()
+        val chunks = wanted.chunked(MAX_LINES_PER_REQUEST)
+        val gate = Semaphore(PARALLEL_REQUESTS)
+        val answers = coroutineScope {
+            chunks.map { chunk ->
+                async { gate.withPermit { askGemini(trackId, key.trim(), chunk.map { slots[it].text }) } }
+            }.awaitAll()
+        }
+        val elapsed = MonotonicClock.nowMs() - started
+        answers.firstNotNullOfOrNull { it as? GeminiAnswer.Problem }?.let { failed ->
+            TrackLog.w(TAG, "Gemini gave up: ${failed.problem} after ${elapsed}ms", about = trackId)
+            return failed
+        }
         val texts = slots.map { it.text }.toMutableList()
-        for (chunk in wanted.chunked(MAX_LINES_PER_REQUEST)) {
-            when (val answer = askGemini(key.trim(), chunk.map { slots[it].text })) {
-                is GeminiAnswer.Texts -> chunk.forEachIndexed { n, index -> texts[index] = answer.texts[n] }
-                is GeminiAnswer.Problem -> return answer
+        val unfinished = LinkedHashSet<Int>()
+        chunks.forEachIndexed { c, chunk ->
+            val answer = answers[c] as GeminiAnswer.Texts
+            chunk.forEachIndexed { n, index ->
+                val text = answer.texts[n]
+                if (text.isBlank() || HangulPronunciation.needsHangul(text)) unfinished += index
+                texts[index] = text
             }
         }
-        return GeminiAnswer.Texts(texts)
+        TrackLog.d(
+            TAG,
+            "Gemini: ${wanted.size} lines in ${chunks.size} request(s), ${elapsed}ms",
+            about = trackId,
+        )
+        return GeminiAnswer.Texts(texts, unfinished)
     }
 
     private val INSTRUCTIONS = """
@@ -235,7 +329,7 @@ object HangulLyrics {
         Example output: ["키미노 나마에오 욘데루", "I love you 즛토"]
     """.trimIndent()
 
-    private suspend fun askGemini(key: String, lines: List<String>): GeminiAnswer {
+    private fun geminiRequest(key: String, lines: List<String>, thinkingLevel: String?): HttpRequest {
         val body = buildJsonObject {
             putJsonObject("systemInstruction") {
                 putJsonArray("parts") { add(buildJsonObject { put("text", INSTRUCTIONS) }) }
@@ -256,31 +350,62 @@ object HangulLyrics {
                     put("type", "ARRAY")
                     putJsonObject("items") { put("type", "STRING") }
                 }
+                if (thinkingLevel != null) {
+                    putJsonObject("thinkingConfig") { put("thinkingLevel", thinkingLevel) }
+                }
             }
         }
-        val response = call(
-            HttpRequest(
-                url = "$MODEL_URL:generateContent",
-                method = "POST",
-                headers = mapOf("x-goog-api-key" to key, "Accept" to "application/json"),
-                body = body.toString().encodeToByteArray(),
-                contentType = "application/json",
-                callTimeoutMs = 90_000,
-                connectTimeoutMs = 10_000,
-            ),
-        ) ?: return GeminiAnswer.Problem(GeminiProblem.Failed)
-        problemOf(response)?.let { return GeminiAnswer.Problem(it) }
+        return HttpRequest(
+            url = "$MODEL_URL:generateContent",
+            method = "POST",
+            headers = mapOf("x-goog-api-key" to key, "Accept" to "application/json"),
+            body = body.toString().encodeToByteArray(),
+            contentType = "application/json",
+            callTimeoutMs = REQUEST_TIMEOUT_MS,
+            connectTimeoutMs = 10_000,
+        )
+    }
 
+    /** One chunk of lines, answered with one text per line, in order. */
+    private suspend fun askGemini(trackId: String, key: String, lines: List<String>): GeminiAnswer {
+        val started = MonotonicClock.nowMs()
+        var failure: String? = null
+        val onFailure: (String) -> Unit = { failure = it }
+        var response = call(geminiRequest(key, lines, THINKING_LEVEL), onFailure)
+        // A model behind the -latest alias that takes no thinking level answers
+        // 400 for it (a key problem is a 400 too, but problemOf names that).
+        if (response != null && response.code == 400 && problemOf(response) == GeminiProblem.Failed) {
+            TrackLog.d(TAG, "Gemini refused the request (${errorSummary(response)}); asking without a thinking level", about = trackId)
+            response = call(geminiRequest(key, lines, null), onFailure)
+        }
+        val elapsed = MonotonicClock.nowMs() - started
+        val answered = response
+        if (answered == null) {
+            TrackLog.w(TAG, "Gemini: no answer after ${elapsed}ms: ${failure ?: "unknown"}", about = trackId)
+            return GeminiAnswer.Problem(GeminiProblem.Failed)
+        }
+        val problem = problemOf(answered)
+        if (problem != null) {
+            TrackLog.w(TAG, "Gemini: HTTP ${answered.code} ${errorSummary(answered)} after ${elapsed}ms", about = trackId)
+            return GeminiAnswer.Problem(problem)
+        }
+
+        var finish: String? = null
         val texts = runCatching {
-            val root = json.parseToJsonElement(response.text()) as JsonObject
+            val root = json.parseToJsonElement(answered.text()) as JsonObject
             if ((root["promptFeedback"] as? JsonObject)?.get("blockReason") != null) {
+                TrackLog.w(TAG, "Gemini blocked the prompt after ${elapsed}ms", about = trackId)
                 return GeminiAnswer.Problem(GeminiProblem.Blocked)
             }
             val candidate = (root["candidates"] as? JsonArray)?.firstOrNull() as? JsonObject
-                ?: return GeminiAnswer.Problem(GeminiProblem.Blocked)
-            val finish = (candidate["finishReason"] as? JsonPrimitive)?.contentOrNull
+            if (candidate == null) {
+                TrackLog.w(TAG, "Gemini answered no candidate after ${elapsed}ms", about = trackId)
+                return GeminiAnswer.Problem(GeminiProblem.Blocked)
+            }
+            finish = (candidate["finishReason"] as? JsonPrimitive)?.contentOrNull
             if (finish != null && finish != "STOP" && finish != "MAX_TOKENS") {
                 // SAFETY, RECITATION, BLOCKLIST, PROHIBITED_CONTENT, …
+                TrackLog.w(TAG, "Gemini stopped: $finish after ${elapsed}ms", about = trackId)
                 return GeminiAnswer.Problem(GeminiProblem.Blocked)
             }
             val parts = ((candidate["content"] as? JsonObject)?.get("parts") as? JsonArray).orEmpty()
@@ -294,12 +419,25 @@ object HangulLyrics {
                 .removeSuffix("```")
                 .trim()
             json.decodeFromString(ListSerializer(String.serializer()), text)
-        }.getOrNull() ?: return GeminiAnswer.Problem(GeminiProblem.Failed)
-
-        val usable = texts.size == lines.size &&
-            texts.none { it.isBlank() || HangulPronunciation.needsHangul(it) }
-        return if (usable) GeminiAnswer.Texts(texts.map(String::trim)) else GeminiAnswer.Problem(GeminiProblem.Failed)
+        }.getOrNull()
+        if (texts == null) {
+            TrackLog.w(TAG, "Gemini: unreadable answer (finish=${finish ?: "?"}) after ${elapsed}ms", about = trackId)
+            return GeminiAnswer.Problem(GeminiProblem.Failed)
+        }
+        if (texts.size != lines.size) {
+            TrackLog.w(TAG, "Gemini: ${texts.size} lines back for ${lines.size} after ${elapsed}ms", about = trackId)
+            return GeminiAnswer.Problem(GeminiProblem.Failed)
+        }
+        return GeminiAnswer.Texts(texts.map(String::trim))
     }
+
+    /** Google's error status and the start of its message; never the request, so never the key. */
+    private fun errorSummary(response: HttpResponse): String = runCatching {
+        val error = (json.parseToJsonElement(response.text()) as JsonObject)["error"] as JsonObject
+        val status = (error["status"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        val message = (error["message"] as? JsonPrimitive)?.contentOrNull.orEmpty().take(160)
+        listOf(status, message).filter { it.isNotBlank() }.joinToString(": ")
+    }.getOrNull().orEmpty()
 
     /** Whether [key] is accepted, asked without spending any of its quota on text. */
     suspend fun checkKey(key: String): KeyCheck {
@@ -320,9 +458,10 @@ object HangulLyrics {
         }
     }
 
-    private suspend fun call(request: HttpRequest): HttpResponse? = try {
+    private suspend fun call(request: HttpRequest, onFailure: ((String) -> Unit)? = null): HttpResponse? = try {
         withContext(ioDispatcher) { NetHttp.execute(request) }
-    } catch (_: HttpException) {
+    } catch (e: HttpException) {
+        onFailure?.invoke(e.message ?: "transport failure")
         null
     }
 
