@@ -40,6 +40,9 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FileDownload
@@ -74,6 +77,7 @@ import androidx.compose.material.icons.rounded.WebAssetOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Waves
 import androidx.compose.material.icons.rounded.Wifi
+import com.music.laya.data.lyrics.HangulLyrics
 import com.music.laya.data.lyrics.translationLanguageName
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -190,6 +194,7 @@ fun SettingsScreen(
     onSpotifyCanvasAuth: (() -> Unit)? = null,
     onAppLanguage: (() -> Unit)? = null,
     onEditSignatureApi: (() -> Unit)? = null,
+    onEditGeminiKey: (() -> Unit)? = null,
     onPlayerPreferences: (() -> Unit)? = null,
     playerPreferencesSubtitle: String? = null,
     onHomeLayout: (() -> Unit)? = null,
@@ -234,6 +239,9 @@ fun SettingsScreen(
     val fullBleedArtwork by AppSettings.fullBleedArtwork.collectAsStateWithLifecycle()
     val legacyMeshGradient by AppSettings.legacyMeshGradient.collectAsStateWithLifecycle()
     val syncedLyrics by AppSettings.syncedLyrics.collectAsStateWithLifecycle()
+    val hangulLyrics by AppSettings.hangulLyrics.collectAsStateWithLifecycle()
+    val hangulGeminiFirst by AppSettings.hangulGeminiFirst.collectAsStateWithLifecycle()
+    val geminiApiKey by AppSettings.geminiApiKey.collectAsStateWithLifecycle()
     val lyricsSources by AppSettings.lyricsSources.collectAsStateWithLifecycle()
     val translationLanguage by AppSettings.translationLanguage.collectAsStateWithLifecycle()
     val theme by AppSettings.themeMode.collectAsStateWithLifecycle()
@@ -298,6 +306,13 @@ fun SettingsScreen(
     var importStatus by remember { mutableStateOf<String?>(null) }
     var confirmImport by remember { mutableStateOf(false) }
     var confirmClearSongCache by remember { mutableStateOf(false) }
+    var confirmClearHangul by remember { mutableStateOf(false) }
+    var hangulUsage by remember { mutableStateOf(HangulLyrics.Usage(0, 0)) }
+    val hangulScope = rememberCoroutineScope()
+    // Read when the page opens: songs are added while it is closed, from the player.
+    LaunchedEffect(hangulLyrics) {
+        if (hangulLyrics) hangulUsage = HangulLyrics.usage()
+    }
     val backup = host.rememberBackup(onExported = { exportStatus = it }, onImported = { importStatus = it })
     val version = host.versionName()
 
@@ -1149,6 +1164,71 @@ fun SettingsScreen(
                         )
                     }
                 }
+                // The Hangul mode needs the platform's player to make it and a key
+                // editor for Gemini; a platform passing no editor has neither yet.
+                if (onEditGeminiKey != null) {
+                    val hangulLyricsTitle = stringResource(Res.string.hangul_lyrics)
+                    row(hangulLyricsTitle, "lyrics", "hangul", "korean", "pronunciation", "romanize", "gemini") {
+                        SettingsRow(
+                            icon = Icons.Rounded.RecordVoiceOver,
+                            title = hangulLyricsTitle,
+                            subtitle = stringResource(Res.string.hangul_lyrics_subtitle),
+                            trailing = {
+                                Switch(
+                                    checked = hangulLyrics,
+                                    onCheckedChange = AppSettings::setHangulLyrics,
+                                    colors = SwitchDefaults.colors(
+                                        checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                        checkedBorderColor = MaterialTheme.colorScheme.primary,
+                                    ),
+                                )
+                            },
+                            onClick = { AppSettings.setHangulLyrics(!hangulLyrics) },
+                        )
+                    }
+                    // Only what the Hangul mode itself uses, and only while it is on.
+                    if (hangulLyrics) {
+                        val hangulOrderTitle = stringResource(Res.string.hangul_lyrics_order)
+                        row(hangulOrderTitle, "hangul", "gemini", "rules") {
+                            SettingsRow(icon = Icons.Rounded.SwapVert, title = hangulOrderTitle)
+                            SegmentedControl(
+                                options = listOf(
+                                    stringResource(Res.string.hangul_lyrics_order_rules),
+                                    stringResource(Res.string.hangul_lyrics_order_gemini),
+                                ),
+                                selectedIndex = if (hangulGeminiFirst) 1 else 0,
+                                onSelect = { AppSettings.setHangulGeminiFirst(it == 1) },
+                                modifier = Modifier.padding(start = ROW_INSET, end = ROW_INSET, bottom = 14.dp),
+                            )
+                        }
+                        val geminiKeyTitle = stringResource(Res.string.gemini_api_key)
+                        row(geminiKeyTitle, "hangul", "gemini", "api key") {
+                            SettingsRow(
+                                icon = Icons.Rounded.Key,
+                                title = geminiKeyTitle,
+                                subtitle = stringResource(
+                                    if (geminiApiKey.isBlank()) Res.string.gemini_api_key_missing else Res.string.gemini_api_key_set,
+                                ),
+                                trailing = { Chevron() },
+                                onClick = onEditGeminiKey,
+                            )
+                        }
+                        val clearHangulTitle = stringResource(Res.string.hangul_lyrics_clear)
+                        row(clearHangulTitle, "hangul", "cache", "free space") {
+                            SettingsRow(
+                                icon = Icons.Rounded.DeleteSweep,
+                                title = clearHangulTitle,
+                                subtitle = stringResource(
+                                    Res.string.hangul_lyrics_saved_summary,
+                                    hangulUsage.songs.toString(),
+                                    hangulBytesLabel(hangulUsage.bytes),
+                                ),
+                                enabled = hangulUsage.songs > 0,
+                                onClick = { confirmClearHangul = true },
+                            )
+                        }
+                    }
+                }
             }
             // What the player shows about the stream: read as a display option, not an experiment.
             val showNerdStatsTitle = stringResource(Res.string.show_nerd_stats)
@@ -1687,6 +1767,30 @@ fun SettingsScreen(
                 },
             )
         }
+    }
+
+    if (confirmClearHangul) {
+        AlertDialog(
+            onDismissRequest = { confirmClearHangul = false },
+            title = { Text(stringResource(Res.string.hangul_lyrics_clear_title)) },
+            text = { Text(stringResource(Res.string.hangul_lyrics_clear_warning)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClearHangul = false
+                    hangulScope.launch {
+                        HangulLyrics.clear()
+                        hangulUsage = HangulLyrics.usage()
+                    }
+                }) {
+                    Text(stringResource(Res.string.clear))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearHangul = false }) {
+                    Text(stringResource(Res.string.cancel))
+                }
+            },
+        )
     }
 
     // Everything in the Cached songs folder goes with it, so say so first.
@@ -2659,3 +2763,10 @@ fun SegmentedControl(
 
 /** The signature server's "Online" line. */
 private val SERVER_ONLINE_GREEN = Color(0xFF34C759)
+
+/** "12 KB", "1.4 MB": the space the saved Hangul pronunciations take. */
+private fun hangulBytesLabel(bytes: Long): String = when {
+    bytes < 1024 -> "$bytes B"
+    bytes < 1024 * 1024 -> "${(bytes + 1023) / 1024} KB"
+    else -> "${bytes / (1024 * 1024)}.${bytes % (1024 * 1024) * 10 / (1024 * 1024)} MB"
+}

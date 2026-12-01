@@ -150,6 +150,7 @@ import com.music.laya.data.LocaleTags
 import com.music.laya.data.lyrics.CharGrowth
 import com.music.laya.data.lyrics.isGeniusSectionHeader
 import com.music.laya.data.lyrics.GrowingWord
+import com.music.laya.data.lyrics.HangulLyrics
 import com.music.laya.data.lyrics.LyricAlignment
 import com.music.laya.data.lyrics.LyricLine
 import com.music.laya.data.lyrics.LyricsSource
@@ -1512,11 +1513,14 @@ internal fun TranslationToggleButton(
 
 /** The left-hand companion to [TranslationToggleButton], producing Latin script. */
 @Composable
+@OptIn(ExperimentalFoundationApi::class)
 internal fun RomanizationToggleButton(
     state: LyricsTranslationUiState,
     showingRomanization: Boolean,
     enabled: Boolean,
     onClick: () -> Unit,
+    /** A hold: remakes the song's Hangul pronunciation. Null leaves the button tap-only. */
+    onLongClick: (() -> Unit)? = null,
 ) {
     val active = showingRomanization || state is LyricsTranslationUiState.Loading
     val tint = when {
@@ -1533,10 +1537,11 @@ internal fun RomanizationToggleButton(
             .size(34.dp)
             .clip(CircleShape)
             .background(LocalPlayerTint.current.copy(alpha = discAlpha))
-            .clickable(
+            .combinedClickable(
                 enabled = enabled,
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
+                onLongClick = onLongClick,
                 onClick = onClick,
             ),
         contentAlignment = Alignment.Center,
@@ -3249,6 +3254,8 @@ internal class LyricsTranslationUi(
     val status: String,
     val toggleTranslation: () -> Unit,
     val toggleRomanization: () -> Unit,
+    /** Remakes this song's Hangul pronunciation; null unless that mode is on. */
+    val regenerateRomanization: (() -> Unit)? = null,
 )
 
 /**
@@ -3291,13 +3298,34 @@ internal fun rememberLyricsTranslation(
     val translationUnavailableMessage = stringResource(Res.string.lyrics_translation_unavailable)
     val alreadyRomanizedMessage = stringResource(Res.string.lyrics_already_romanized)
     val romanizationUnavailableMessage = stringResource(Res.string.lyrics_romanization_unavailable)
+    // The romanization button's Hangul mode (HangulLyrics): what it makes is
+    // kept per song, so switching it resets the romanization like a new sheet.
+    val hangulMode by PlayerSettings.hangulLyrics.collectAsStateWithLifecycle()
+    val hangulReadableMessage = stringResource(Res.string.hangul_lyrics_already_readable)
+    val hangulUnavailableMessage = stringResource(Res.string.hangul_lyrics_unavailable)
+    val hangulRemakingMessage = stringResource(Res.string.hangul_lyrics_remaking)
+    val geminiProblemMessages = mapOf(
+        HangulLyrics.GeminiProblem.NoKey to
+            stringResource(Res.string.hangul_lyrics_stand_in, stringResource(Res.string.hangul_gemini_no_key)),
+        HangulLyrics.GeminiProblem.Quota to
+            stringResource(Res.string.hangul_lyrics_stand_in, stringResource(Res.string.hangul_gemini_quota)),
+        HangulLyrics.GeminiProblem.KeyRejected to
+            stringResource(Res.string.hangul_lyrics_stand_in, stringResource(Res.string.hangul_gemini_key_rejected)),
+        HangulLyrics.GeminiProblem.Blocked to
+            stringResource(Res.string.hangul_lyrics_stand_in, stringResource(Res.string.hangul_gemini_blocked)),
+        HangulLyrics.GeminiProblem.Failed to
+            stringResource(Res.string.hangul_lyrics_stand_in, stringResource(Res.string.hangul_gemini_failed)),
+    )
     var translationState by remember(trackId, translationLanguage, lyrics) {
         mutableStateOf<LyricsTranslationUiState>(LyricsTranslationUiState.Idle)
     }
-    var romanizationState by remember(trackId, translationLanguage, lyrics) {
+    var romanizationState by remember(trackId, translationLanguage, lyrics, hangulMode) {
         mutableStateOf<LyricsTranslationUiState>(LyricsTranslationUiState.Idle)
     }
-    var lyricsDisplayMode by remember(trackId, translationLanguage, lyrics) {
+    var hangulNote by remember(trackId, translationLanguage, lyrics, hangulMode) {
+        mutableStateOf<HangulLyrics.Note?>(null)
+    }
+    var lyricsDisplayMode by remember(trackId, translationLanguage, lyrics, hangulMode) {
         mutableStateOf(LyricsDisplayMode.Original)
     }
     val showingTranslation = lyricsDisplayMode == LyricsDisplayMode.Translated
@@ -3306,10 +3334,10 @@ internal fun rememberLyricsTranslation(
     var translationJob by remember(trackId, translationLanguage, lyrics) {
         mutableStateOf<Job?>(null)
     }
-    var romanizationJob by remember(trackId, translationLanguage, lyrics) {
+    var romanizationJob by remember(trackId, translationLanguage, lyrics, hangulMode) {
         mutableStateOf<Job?>(null)
     }
-    DisposableEffect(trackId, translationLanguage, lyrics) {
+    DisposableEffect(trackId, translationLanguage, lyrics, hangulMode) {
         onDispose {
             translationJob?.cancel()
             romanizationJob?.cancel()
@@ -3385,8 +3413,55 @@ internal fun rememberLyricsTranslation(
             }
         }
     }
+    fun requestRomanization(regenerate: Boolean) {
+        val source = lyrics.orEmpty()
+        if (source.isEmpty()) return
+        haptics.play(Haptic.Tap)
+        romanizationState = LyricsTranslationUiState.Loading
+        translationJob?.cancel()
+        if (translationState is LyricsTranslationUiState.Loading) {
+            translationState = LyricsTranslationUiState.Idle
+        }
+        romanizationJob?.cancel()
+        romanizationJob = translationScope.launch {
+            val result = if (regenerate) {
+                PlayerPlatform.host.regenerateRomanization(trackId, source, translationLanguage)
+            } else {
+                PlayerPlatform.host.romanizeLyrics(
+                    trackId = trackId,
+                    lines = source,
+                    targetLanguageTag = translationLanguage,
+                )
+            }
+            when (result) {
+                is LyricsRomanizationResult.Romanized -> {
+                    romanizationState = LyricsTranslationUiState.Ready(result.lines)
+                    hangulNote = result.hangul
+                    lyricsDisplayMode = LyricsDisplayMode.Romanized
+                    translationTransition++
+                    haptics.play(Haptic.ToggleOn)
+                    // Gemini was asked first but the rules answered: say why, once, as it is made.
+                    val note = result.hangul
+                    val problem = note?.geminiProblem
+                    if (note != null && problem != null && !note.fromStore) {
+                        geminiProblemMessages[problem]?.let(PlayerPlatform.host::showMessage)
+                    }
+                }
+                LyricsRomanizationResult.AlreadyRomanized -> {
+                    romanizationState = LyricsTranslationUiState.SameLanguage
+                    PlayerPlatform.host.showMessage(if (hangulMode) hangulReadableMessage else alreadyRomanizedMessage)
+                }
+                LyricsRomanizationResult.Unavailable -> {
+                    romanizationState = LyricsTranslationUiState.Idle
+                    PlayerPlatform.host.showMessage(
+                        if (hangulMode) hangulUnavailableMessage else romanizationUnavailableMessage,
+                    )
+                }
+            }
+        }
+    }
     val toggleRomanization: () -> Unit = toggleRomanization@{
-        when (val state = romanizationState) {
+        when (romanizationState) {
             is LyricsTranslationUiState.Ready -> {
                 lyricsDisplayMode = if (showingRomanization) {
                     LyricsDisplayMode.Original
@@ -3399,43 +3474,37 @@ internal fun rememberLyricsTranslation(
             LyricsTranslationUiState.Loading -> Unit
             LyricsTranslationUiState.SameLanguage -> {
                 haptics.play(Haptic.Tap)
-                PlayerPlatform.host.showMessage(alreadyRomanizedMessage)
+                PlayerPlatform.host.showMessage(if (hangulMode) hangulReadableMessage else alreadyRomanizedMessage)
             }
-            LyricsTranslationUiState.Idle -> {
-                val source = lyrics.orEmpty()
-                if (source.isEmpty()) return@toggleRomanization
-                haptics.play(Haptic.Tap)
-                romanizationState = LyricsTranslationUiState.Loading
-                translationJob?.cancel()
-                if (translationState is LyricsTranslationUiState.Loading) {
-                    translationState = LyricsTranslationUiState.Idle
-                }
-                romanizationJob?.cancel()
-                romanizationJob = translationScope.launch {
-                    when (
-                        val result = PlayerPlatform.host.romanizeLyrics(
-                            trackId = trackId,
-                            lines = source,
-                            targetLanguageTag = translationLanguage,
-                        )
-                    ) {
-                        is LyricsRomanizationResult.Romanized -> {
-                            romanizationState = LyricsTranslationUiState.Ready(result.lines)
-                            lyricsDisplayMode = LyricsDisplayMode.Romanized
-                            translationTransition++
-                            haptics.play(Haptic.ToggleOn)
-                        }
-                        LyricsRomanizationResult.AlreadyRomanized -> {
-                            romanizationState = LyricsTranslationUiState.SameLanguage
-                            PlayerPlatform.host.showMessage(alreadyRomanizedMessage)
-                        }
-                        LyricsRomanizationResult.Unavailable -> {
-                            romanizationState = LyricsTranslationUiState.Idle
-                            PlayerPlatform.host.showMessage(romanizationUnavailableMessage)
-                        }
-                    }
-                }
-            }
+            LyricsTranslationUiState.Idle -> requestRomanization(regenerate = false)
+        }
+    }
+    // Held on the romanization button: this song's Hangul pronunciation made
+    // again, past the saved one — after a Gemini key is added, or when the
+    // rules' version was only standing in.
+    val regenerateRomanization: (() -> Unit)? = if (!hangulMode) {
+        null
+    } else {
+        regenerate@{
+            if (romanizationState is LyricsTranslationUiState.Loading || lyrics.isNullOrEmpty()) return@regenerate
+            PlayerPlatform.host.showMessage(hangulRemakingMessage)
+            requestRomanization(regenerate = true)
+        }
+    }
+    // A song whose Hangul pronunciation was made before opens with it, read
+    // back from the device rather than made again.
+    LaunchedEffect(trackId, translationLanguage, lyrics, hangulMode) {
+        if (!hangulMode) return@LaunchedEffect
+        val source = lyrics.orEmpty()
+        if (source.isEmpty() || romanizationState != LyricsTranslationUiState.Idle) return@LaunchedEffect
+        val saved = PlayerPlatform.host.savedRomanization(trackId, source) ?: return@LaunchedEffect
+        // The button may have been pressed while the file was read.
+        if (romanizationState != LyricsTranslationUiState.Idle) return@LaunchedEffect
+        romanizationState = LyricsTranslationUiState.Ready(saved.lines)
+        hangulNote = saved.hangul
+        if (lyricsDisplayMode == LyricsDisplayMode.Original) {
+            lyricsDisplayMode = LyricsDisplayMode.Romanized
+            translationTransition++
         }
     }
     // The one line that sits above the scrubber while the lyrics are open: which
@@ -3447,15 +3516,19 @@ internal fun rememberLyricsTranslation(
         translationState is LyricsTranslationUiState.Loading ->
             stringResource(Res.string.translating_lyrics_to, translationLanguageName)
         romanizationState is LyricsTranslationUiState.Loading ->
-            stringResource(Res.string.romanizing_lyrics)
+            stringResource(if (hangulMode) Res.string.hangul_lyrics_making else Res.string.romanizing_lyrics)
         showingTranslation ->
             stringResource(Res.string.lyrics_translated_to, translationLanguageName)
-        showingRomanization ->
-            stringResource(Res.string.lyrics_romanized)
+        showingRomanization -> when {
+            hangulNote == null -> stringResource(Res.string.lyrics_romanized)
+            hangulNote?.method == HangulLyrics.Method.Gemini -> stringResource(Res.string.hangul_lyrics_by_gemini)
+            hangulNote?.geminiProblem != null -> stringResource(Res.string.hangul_lyrics_by_rules_stand_in)
+            else -> stringResource(Res.string.hangul_lyrics_by_rules)
+        }
         translationState is LyricsTranslationUiState.SameLanguage ->
             stringResource(Res.string.lyrics_already_in_language, translationLanguageName)
         romanizationState is LyricsTranslationUiState.SameLanguage ->
-            stringResource(Res.string.lyrics_already_romanized)
+            stringResource(if (hangulMode) Res.string.hangul_lyrics_already_readable else Res.string.lyrics_already_romanized)
         lyricsSource != null -> stringResource(Res.string.lyrics_by, lyricsSource.label)
         lyricsUnavailable -> stringResource(Res.string.no_lyrics_found)
         lyrics.isNullOrEmpty() -> loadingText
@@ -3474,5 +3547,6 @@ internal fun rememberLyricsTranslation(
         status = status,
         toggleTranslation = toggleTranslation,
         toggleRomanization = toggleRomanization,
+        regenerateRomanization = regenerateRomanization,
     )
 }

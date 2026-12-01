@@ -11,9 +11,11 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.unit.IntSize
 import com.music.laya.data.canvas.CanvasArtwork
 import com.music.laya.data.listentogether.PartyMember
+import com.music.laya.data.lyrics.HangulLyrics
 import com.music.laya.data.lyrics.LyricLine
 import com.music.laya.data.lyrics.LyricsSource
 import com.music.laya.data.model.Song
+import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.settings.AudioQuality
 import com.music.laya.data.settings.LastPlayerScreen
 import com.music.laya.data.settings.SmartAnalysis
@@ -157,6 +159,23 @@ interface PlayerHost {
         lines: List<LyricLine>,
         targetLanguageTag: String,
     ): LyricsRomanizationResult
+
+    /**
+     * [romanizeLyrics] made afresh, throwing away what was kept for these
+     * lines. Only the Hangul pronunciation keeps anything, so elsewhere it is
+     * the same call.
+     */
+    suspend fun regenerateRomanization(
+        trackId: String,
+        lines: List<LyricLine>,
+        targetLanguageTag: String,
+    ): LyricsRomanizationResult = romanizeLyrics(trackId, lines, targetLanguageTag)
+
+    /** A romanization already kept on the device for these lines, without making one. */
+    suspend fun savedRomanization(
+        trackId: String,
+        lines: List<LyricLine>,
+    ): LyricsRomanizationResult.Romanized? = null
 
     /** A short, non-blocking notice — a Toast on the phone. */
     fun showMessage(message: String)
@@ -313,6 +332,8 @@ interface PlayerSettingsSource {
     val syncedLyrics: StateFlow<Boolean>
     val translationLanguage: StateFlow<String>
     val versionAlignmentInProgress: StateFlow<Boolean>
+    /** Romanization spelled in Hangul — see [HangulLyrics]. */
+    val hangulLyrics: StateFlow<Boolean> get() = AppSettings.hangulLyrics
 
     fun setLastPlayerScreen(value: LastPlayerScreen)
     fun setLyricsOffsetMs(value: Int)
@@ -372,7 +393,11 @@ sealed interface LyricsTranslationResult {
 }
 
 sealed interface LyricsRomanizationResult {
-    data class Romanized(val lines: List<LyricLine>) : LyricsRomanizationResult
+    data class Romanized(
+        val lines: List<LyricLine>,
+        /** How a Hangul pronunciation was made; null for the Latin romanization. */
+        val hangul: HangulLyrics.Note? = null,
+    ) : LyricsRomanizationResult
     data object AlreadyRomanized : LyricsRomanizationResult
     data object Unavailable : LyricsRomanizationResult
 }

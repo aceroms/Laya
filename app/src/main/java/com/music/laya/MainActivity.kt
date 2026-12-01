@@ -176,6 +176,7 @@ import com.music.laya.ui.screens.libraryLinks
 import com.music.laya.ui.screens.CACHE_FOLDER_BROWSE_ID
 import com.music.laya.ui.screens.ListenTogetherScreen
 import com.music.laya.ui.screens.PartyServerEditor
+import com.music.laya.ui.screens.GeminiKeyEditor
 import com.music.laya.ui.screens.SignatureApiEditor
 import com.music.laya.ui.screens.SettingsScreen
 import com.music.laya.ui.screens.SourceEditorAlert
@@ -617,6 +618,7 @@ private fun LayaApp(
     var confirmJioSaavn by remember { mutableStateOf(false) }
     var editingPartyServer by remember { mutableStateOf(false) }
     var editingSignatureApi by remember { mutableStateOf(false) }
+    var editingGeminiKey by remember { mutableStateOf(false) }
     var detailActiveShelf by remember { mutableStateOf<HomeShelf?>(null) }
     var librarySortMenuOpen by remember { mutableStateOf(false) }
     var showLyricsSources by remember { mutableStateOf(false) }
@@ -2800,6 +2802,7 @@ private fun LayaApp(
         BackHandler(enabled = editingSource != null) { editingSource = null }
         BackHandler(enabled = editingPartyServer) { editingPartyServer = false }
         BackHandler(enabled = editingSignatureApi) { editingSignatureApi = false }
+        BackHandler(enabled = editingGeminiKey) { editingGeminiKey = false }
 
         // On a tablet the page and the player stand side by side rather than
         // one over the other: everything a phone stacks in a single column —
@@ -3078,6 +3081,7 @@ private fun LayaApp(
                                 onSpotifyCanvasAuth = { showSpotifyCanvasAuth = true },
                                 onAppLanguage = { showAppLanguage = true },
                                 onEditSignatureApi = { editingSignatureApi = true },
+                                onEditGeminiKey = { editingGeminiKey = true },
                                 onPlayerPreferences = { navigator.push(AppRoute.PlayerPreferences) },
                                 onHomeLayout = { navigator.push(AppRoute.HomeLayout) },
                                 onProxySettings = { context.startActivity(Intent(context, com.music.laya.proxy.AppProxySettingsActivity::class.java)) },
@@ -5464,6 +5468,13 @@ private fun LayaApp(
             SignatureApiEditor(
                 hazeState = hazeState,
                 onDismiss = { editingSignatureApi = false },
+            )
+        }
+
+        if (editingGeminiKey) {
+            GeminiKeyEditor(
+                hazeState = hazeState,
+                onDismiss = { editingGeminiKey = false },
             )
         }
 

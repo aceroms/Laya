@@ -463,6 +463,18 @@ object AppSettings {
     val translationLanguage = MutableStateFlow("")
 
     /**
+     * The romanization button spells Japanese and Chinese lines in Hangul, as
+     * they are sung, instead of Latin letters — see [com.music.laya.data.lyrics.HangulLyrics].
+     */
+    val hangulLyrics = MutableStateFlow(false)
+
+    /** Gemini before the rule-based spelling when [hangulLyrics] makes a pronunciation. */
+    val hangulGeminiFirst = MutableStateFlow(false)
+
+    /** The listener's own Gemini API key for [hangulLyrics]; blank skips Gemini. */
+    val geminiApiKey = MutableStateFlow("")
+
+    /**
      * Plays a looping video behind the cover art on the player when one is
      * published for the track — Spotify's Canvas, Apple's motion artwork.
      *
@@ -934,6 +946,9 @@ object AppSettings {
         lyricsOffsetMs.value = prefs.getInt(KEY_LYRICS_OFFSET_MS, 0)
             .coerceIn(MIN_LYRICS_OFFSET_MS, MAX_LYRICS_OFFSET_MS)
         translationLanguage.value = prefs.getString(KEY_TRANSLATION_LANGUAGE, "").orEmpty()
+        hangulLyrics.value = prefs.getBoolean(KEY_HANGUL_LYRICS, false)
+        hangulGeminiFirst.value = prefs.getBoolean(KEY_HANGUL_GEMINI_FIRST, false)
+        geminiApiKey.value = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty()
         if (highPerformanceMode.value) {
             reduceAnimation.value = false
             reduceDynamicBlur.value = false
@@ -1405,6 +1420,23 @@ object AppSettings {
     fun setTranslationLanguage(value: String) {
         translationLanguage.value = value
         prefs.edit().putString(KEY_TRANSLATION_LANGUAGE, value).apply()
+    }
+
+    fun setHangulLyrics(value: Boolean) {
+        hangulLyrics.value = value
+        prefs.edit().putBoolean(KEY_HANGUL_LYRICS, value).apply()
+    }
+
+    fun setHangulGeminiFirst(value: Boolean) {
+        hangulGeminiFirst.value = value
+        prefs.edit().putBoolean(KEY_HANGUL_GEMINI_FIRST, value).apply()
+    }
+
+    /** Blank forgets the key. */
+    fun setGeminiApiKey(value: String) {
+        val trimmed = value.trim()
+        geminiApiKey.value = trimmed
+        prefs.edit().putString(KEY_GEMINI_API_KEY, trimmed).apply()
     }
 
     fun setSyncedLyrics(value: Boolean) {
@@ -2013,6 +2045,7 @@ object AppSettings {
         KEY_LISTENBRAINZ_TOKEN,
         KEY_SPOTIFY_SPDC_TOKEN,
         KEY_PAXSENIX_API_KEY,
+        KEY_GEMINI_API_KEY,
     )
 
     /**
@@ -2122,6 +2155,9 @@ object AppSettings {
     private const val KEY_LYRICS_BLUR = "lyrics_blur"
     private const val KEY_LYRICS_OFFSET_MS = "lyrics_offset_ms"
     private const val KEY_TRANSLATION_LANGUAGE = "translation_language"
+    private const val KEY_HANGUL_LYRICS = "hangul_lyrics"
+    private const val KEY_HANGUL_GEMINI_FIRST = "hangul_gemini_first"
+    private const val KEY_GEMINI_API_KEY = "gemini_api_key"
     private const val KEY_ANIMATED_CANVAS = "animated_canvas"
     private const val KEY_CANVAS_OVER_CELLULAR = "canvas_over_cellular"
     private const val KEY_SPOTIFY_CANVAS_AUTO_HIDE = "spotify_canvas_auto_hide"

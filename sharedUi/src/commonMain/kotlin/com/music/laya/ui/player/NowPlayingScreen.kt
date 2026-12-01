@@ -2137,6 +2137,7 @@ fun NowPlayingScreen(
                                     showingRomanization = lyricsTranslation.showingRomanization,
                                     enabled = !lyrics.isNullOrEmpty(),
                                     onClick = lyricsTranslation.toggleRomanization,
+                                    onLongClick = lyricsTranslation.regenerateRomanization,
                                 )
                             },
                             translationToggle = {
@@ -3697,6 +3698,7 @@ fun NowPlayingScreen(
                                         showingRomanization = lyricsTranslation.showingRomanization,
                                         enabled = translateShown && !lyrics.isNullOrEmpty(),
                                         onClick = lyricsTranslation.toggleRomanization,
+                                        onLongClick = lyricsTranslation.regenerateRomanization,
                                     )
                                 }
                                 Row(

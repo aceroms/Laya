@@ -21,6 +21,7 @@ import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import okhttp3.OkHttpClient
 import com.music.laya.auth.AuthStore
 import com.music.laya.data.DebugLog
+import com.music.laya.data.lyrics.HangulLyrics
 import com.music.laya.data.lyrics.LyricsTranslation
 import com.music.laya.data.sources.lossless.VerificationLoss
 import androidx.appcompat.app.AppCompatDelegate
@@ -120,6 +121,8 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
         }
         registerShortcuts()
         LyricsTranslation.cacheDir = cacheDir.toOkioPath()
+        // Not the cache directory: kept until the listener clears it in Settings.
+        HangulLyrics.storeDir = filesDir.toOkioPath() / "hangul_lyrics"
         // PlaybackService shares this process, so seeding the cookie here means
         // stream resolution is authenticated from the first play onwards.
         authStore = AuthStore(this)

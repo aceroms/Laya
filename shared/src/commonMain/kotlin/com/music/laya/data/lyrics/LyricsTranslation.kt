@@ -108,7 +108,7 @@ object LyricsTranslation {
         val texts: List<String>,
     )
 
-    private data class TextSlot(
+    internal data class TextSlot(
         val lineIndex: Int,
         val background: Boolean,
         val text: String,
@@ -281,7 +281,7 @@ object LyricsTranslation {
         )
     }
 
-    private fun flatten(lines: List<LyricLine>): List<TextSlot> = buildList {
+    internal fun flatten(lines: List<LyricLine>): List<TextSlot> = buildList {
         lines.forEachIndexed { index, line ->
             if (line.text.isNotBlank()) {
                 val header = Genius.isSectionHeader(line.text)
@@ -477,7 +477,7 @@ object LyricsTranslation {
         null
     }
 
-    private fun rebuild(
+    internal fun rebuild(
         original: List<LyricLine>,
         slots: List<TextSlot>,
         translated: List<String>,

@@ -1178,4 +1178,11 @@
   <string name="lossless_verify_browser_hint">브라우저에서 Cloudflare 확인을 완료하세요. Laya에서 자동으로 마무리합니다.</string>
   <string name="lossless_verified_toast">%1$s 확인 완료</string>
   <string name="korean">한국어</string>
+  <string name="gemini_key_title">Gemini API 키</string>
+  <string name="gemini_key_description">가사의 한글 발음을 만들 때만 사용합니다. Google AI Studio에서 만든 키를 입력하세요. 키는 이 기기에만 저장됩니다.</string>
+  <string name="gemini_key_hint">AIza…</string>
+  <string name="gemini_key_ok">키가 정상입니다</string>
+  <string name="gemini_key_rejected">키가 거부되었습니다</string>
+  <string name="gemini_key_quota">키는 정상이지만 지금은 사용 한도에 걸려 있습니다</string>
+  <string name="gemini_key_failed">Gemini에 연결할 수 없습니다</string>
 </resources>

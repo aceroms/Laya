@@ -22,6 +22,7 @@ import com.music.laya.R
 import com.music.laya.data.canvas.CanvasArtwork
 import com.music.laya.data.canvas.CanvasRepository
 import com.music.laya.data.listentogether.ListenTogether
+import com.music.laya.data.lyrics.HangulLyrics
 import com.music.laya.data.lyrics.LyricLine
 import com.music.laya.data.lyrics.LyricsTranslation
 import com.music.laya.data.model.Song
@@ -214,6 +215,61 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         }
 
     override suspend fun romanizeLyrics(
+        trackId: String,
+        lines: List<LyricLine>,
+        targetLanguageTag: String,
+    ): LyricsRomanizationResult =
+        if (AppSettings.hangulLyrics.value) {
+            hangulLyrics(trackId, lines, targetLanguageTag, regenerate = false)
+        } else {
+            latinLyrics(trackId, lines, targetLanguageTag)
+        }
+
+    override suspend fun regenerateRomanization(
+        trackId: String,
+        lines: List<LyricLine>,
+        targetLanguageTag: String,
+    ): LyricsRomanizationResult =
+        if (AppSettings.hangulLyrics.value) {
+            hangulLyrics(trackId, lines, targetLanguageTag, regenerate = true)
+        } else {
+            latinLyrics(trackId, lines, targetLanguageTag)
+        }
+
+    override suspend fun savedRomanization(
+        trackId: String,
+        lines: List<LyricLine>,
+    ): LyricsRomanizationResult.Romanized? =
+        if (AppSettings.hangulLyrics.value) {
+            HangulLyrics.saved(trackId, lines)?.let { LyricsRomanizationResult.Romanized(it.lines, it.note) }
+        } else {
+            null
+        }
+
+    private suspend fun hangulLyrics(
+        trackId: String,
+        lines: List<LyricLine>,
+        targetLanguageTag: String,
+        regenerate: Boolean,
+    ): LyricsRomanizationResult =
+        when (
+            val result = HangulLyrics.pronounce(
+                trackId = trackId,
+                lines = lines,
+                targetLanguageTag = targetLanguageTag,
+                geminiFirst = AppSettings.hangulGeminiFirst.value,
+                geminiKey = AppSettings.geminiApiKey.value,
+                regenerate = regenerate,
+            )
+        ) {
+            is HangulLyrics.Result.Ready -> LyricsRomanizationResult.Romanized(result.lines, result.note)
+            HangulLyrics.Result.AlreadyReadable -> LyricsRomanizationResult.AlreadyRomanized
+            // Cyrillic, Thai, …: the Latin romanization is still the help there.
+            HangulLyrics.Result.NotApplicable -> latinLyrics(trackId, lines, targetLanguageTag)
+            is HangulLyrics.Result.Unavailable -> LyricsRomanizationResult.Unavailable
+        }
+
+    private suspend fun latinLyrics(
         trackId: String,
         lines: List<LyricLine>,
         targetLanguageTag: String,
