@@ -1263,7 +1263,7 @@
     <string name="lossless_verified_until">Verified · until %1$s</string>
     <string name="korean">한국어</string>
     <string name="gemini_key_title">Gemini API key</string>
-    <string name="gemini_key_description">Used only to make the Hangul pronunciation of lyrics. Enter a key made in Google AI Studio. It is stored only on this device.</string>
+    <string name="gemini_key_description">Used only to make the Hangul pronunciation of lyrics. Enter a key made in Google AI Studio. Settings exports leave it out.</string>
     <string name="gemini_key_hint">AIza…</string>
     <string name="gemini_key_ok">The key works</string>
     <string name="gemini_key_rejected">The key was rejected</string>

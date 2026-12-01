@@ -3305,16 +3305,11 @@ internal fun rememberLyricsTranslation(
     val hangulUnavailableMessage = stringResource(Res.string.hangul_lyrics_unavailable)
     val hangulRemakingMessage = stringResource(Res.string.hangul_lyrics_remaking)
     val geminiProblemMessages = mapOf(
-        HangulLyrics.GeminiProblem.NoKey to
-            stringResource(Res.string.hangul_lyrics_stand_in, stringResource(Res.string.hangul_gemini_no_key)),
-        HangulLyrics.GeminiProblem.Quota to
-            stringResource(Res.string.hangul_lyrics_stand_in, stringResource(Res.string.hangul_gemini_quota)),
-        HangulLyrics.GeminiProblem.KeyRejected to
-            stringResource(Res.string.hangul_lyrics_stand_in, stringResource(Res.string.hangul_gemini_key_rejected)),
-        HangulLyrics.GeminiProblem.Blocked to
-            stringResource(Res.string.hangul_lyrics_stand_in, stringResource(Res.string.hangul_gemini_blocked)),
-        HangulLyrics.GeminiProblem.Failed to
-            stringResource(Res.string.hangul_lyrics_stand_in, stringResource(Res.string.hangul_gemini_failed)),
+        HangulLyrics.GeminiProblem.NoKey to stringResource(Res.string.hangul_stand_in_no_key),
+        HangulLyrics.GeminiProblem.Quota to stringResource(Res.string.hangul_stand_in_quota),
+        HangulLyrics.GeminiProblem.KeyRejected to stringResource(Res.string.hangul_stand_in_key_rejected),
+        HangulLyrics.GeminiProblem.Blocked to stringResource(Res.string.hangul_stand_in_blocked),
+        HangulLyrics.GeminiProblem.Failed to stringResource(Res.string.hangul_stand_in_failed),
     )
     var translationState by remember(trackId, translationLanguage, lyrics) {
         mutableStateOf<LyricsTranslationUiState>(LyricsTranslationUiState.Idle)
