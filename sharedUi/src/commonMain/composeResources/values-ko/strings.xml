@@ -839,6 +839,7 @@
     <string name="hangul_lyrics_by_gemini">한글 발음 · Gemini</string>
     <string name="hangul_lyrics_by_rules">한글 발음 · 규칙 변환</string>
     <string name="hangul_lyrics_by_rules_stand_in">한글 발음 · 규칙 변환 (임시)</string>
+    <string name="hangul_lyrics_refining">한글 발음 · 규칙 변환 · Gemini로 다듬는 중…</string>
     <string name="hangul_lyrics_already_readable">이미 한글이나 영어로 읽을 수 있는 가사입니다</string>
     <string name="hangul_lyrics_unavailable">한글 발음을 만들지 못했습니다. 인터넷 연결을 확인하고 다시 시도하세요</string>
     <string name="hangul_lyrics_remaking">이 곡의 한글 발음을 다시 만듭니다</string>

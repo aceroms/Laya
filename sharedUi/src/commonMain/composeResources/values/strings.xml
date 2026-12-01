@@ -841,6 +841,7 @@
     <string name="hangul_lyrics_by_gemini">Hangul pronunciation · Gemini</string>
     <string name="hangul_lyrics_by_rules">Hangul pronunciation · Built-in rules</string>
     <string name="hangul_lyrics_by_rules_stand_in">Hangul pronunciation · Built-in rules (stand-in)</string>
+    <string name="hangul_lyrics_refining">Hangul pronunciation · Built-in rules · Gemini is refining…</string>
     <string name="hangul_lyrics_already_readable">These lyrics can already be read in Hangul or Latin letters</string>
     <string name="hangul_lyrics_unavailable">Could not make the Hangul pronunciation. Check the connection and try again</string>
     <string name="hangul_lyrics_remaking">Making the Hangul pronunciation of this song again</string>

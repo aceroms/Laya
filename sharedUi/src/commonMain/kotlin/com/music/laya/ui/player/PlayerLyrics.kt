@@ -3320,6 +3320,10 @@ internal fun rememberLyricsTranslation(
     var hangulNote by remember(trackId, translationLanguage, lyrics, hangulMode) {
         mutableStateOf<HangulLyrics.Note?>(null)
     }
+    // The rules' version is on screen while Gemini writes its own.
+    var hangulRefining by remember(trackId, translationLanguage, lyrics, hangulMode) {
+        mutableStateOf(false)
+    }
     var lyricsDisplayMode by remember(trackId, translationLanguage, lyrics, hangulMode) {
         mutableStateOf(LyricsDisplayMode.Original)
     }
@@ -3408,6 +3412,32 @@ internal fun rememberLyricsTranslation(
             }
         }
     }
+    // A pronunciation the rules answered while Gemini writes its own
+    // (HangulLyrics.Note.geminiPending): wait for Gemini's and swap it in.
+    // When Gemini fails, the rules' version stays and the toast says why.
+    suspend fun awaitGeminiVersion(source: List<LyricLine>) {
+        hangulRefining = true
+        val refined = try {
+            PlayerPlatform.host.refineHangulLyrics(trackId, source)
+        } finally {
+            hangulRefining = false
+        }
+        when (refined) {
+            is HangulLyrics.Result.Ready -> {
+                romanizationState = LyricsTranslationUiState.Ready(refined.lines)
+                hangulNote = refined.note
+                if (lyricsDisplayMode == LyricsDisplayMode.Romanized) translationTransition++
+            }
+            is HangulLyrics.Result.Unavailable -> {
+                val problem = refined.geminiProblem ?: HangulLyrics.GeminiProblem.Failed
+                hangulNote = hangulNote?.copy(geminiProblem = problem, geminiPending = false)
+                geminiProblemMessages[problem]?.let(PlayerPlatform.host::showMessage)
+            }
+            else -> {
+                hangulNote = hangulNote?.copy(geminiPending = false)
+            }
+        }
+    }
     fun requestRomanization(regenerate: Boolean) {
         val source = lyrics.orEmpty()
         if (source.isEmpty()) return
@@ -3441,6 +3471,7 @@ internal fun rememberLyricsTranslation(
                     if (note != null && problem != null && !note.fromStore) {
                         geminiProblemMessages[problem]?.let(PlayerPlatform.host::showMessage)
                     }
+                    if (note?.geminiPending == true) awaitGeminiVersion(source)
                 }
                 LyricsRomanizationResult.AlreadyRomanized -> {
                     romanizationState = LyricsTranslationUiState.SameLanguage
@@ -3501,6 +3532,11 @@ internal fun rememberLyricsTranslation(
             lyricsDisplayMode = LyricsDisplayMode.Romanized
             translationTransition++
         }
+        // Left before Gemini's version came: pick it up (or the request still running).
+        if (saved.hangul?.geminiPending == true) {
+            romanizationJob?.cancel()
+            romanizationJob = translationScope.launch { awaitGeminiVersion(source) }
+        }
     }
     // The one line that sits above the scrubber while the lyrics are open: which
     // of the providers the timings came from, or what the translation is doing.
@@ -3515,6 +3551,7 @@ internal fun rememberLyricsTranslation(
         showingTranslation ->
             stringResource(Res.string.lyrics_translated_to, translationLanguageName)
         showingRomanization -> when {
+            hangulRefining -> stringResource(Res.string.hangul_lyrics_refining)
             hangulNote == null -> stringResource(Res.string.lyrics_romanized)
             hangulNote?.method == HangulLyrics.Method.Gemini -> stringResource(Res.string.hangul_lyrics_by_gemini)
             hangulNote?.geminiProblem != null -> stringResource(Res.string.hangul_lyrics_by_rules_stand_in)

@@ -16,7 +16,12 @@ actual object NetHttp {
         if (call == null && connect == null) Http.client
         else derived.getOrPut(call to connect) {
             Http.client.newBuilder().apply {
-                call?.let { callTimeout(it, TimeUnit.MILLISECONDS) }
+                call?.let {
+                    callTimeout(it, TimeUnit.MILLISECONDS)
+                    // A call allowed longer than the shared read timeout means it:
+                    // a model writing its whole answer sends nothing until it is done.
+                    if (it > Http.client.readTimeoutMillis) readTimeout(it, TimeUnit.MILLISECONDS)
+                }
                 connect?.let { connectTimeout(it, TimeUnit.MILLISECONDS) }
             }.build()
         }

@@ -9,6 +9,10 @@ import com.music.laya.platform.HttpResponse
 import com.music.laya.platform.NetHttp
 import com.music.laya.platform.ioDispatcher
 import com.music.laya.platform.sha256
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -48,7 +52,8 @@ import kotlin.concurrent.Volatile
  *    already fetches ([HangulPronunciation]). Free, no key.
  *  - [Method.Gemini] asks the Gemini API with the listener's own key, which
  *    reads kanji in context and copes with mixed lines better.
- * When the first fails, the second is tried.
+ * When the first fails, the second is tried. With Gemini first, the rules'
+ * version is shown at once and Gemini's replaces it when it comes ([refine]).
  *
  * What comes out is kept on the device, in [storeDir], per track and per lyric
  * sheet, so a song is made once and read back every time it plays. Unlike the
@@ -66,8 +71,15 @@ object HangulLyrics {
     /**
      * How a pronunciation was made. [geminiProblem] is set when Gemini came
      * first but [Method.Rule] answered instead — a stand-in worth remaking.
+     * [geminiPending] marks the rules' version shown while Gemini, which came
+     * first, is still writing its own: [refine] waits for that one.
      */
-    data class Note(val method: Method, val geminiProblem: GeminiProblem?, val fromStore: Boolean)
+    data class Note(
+        val method: Method,
+        val geminiProblem: GeminiProblem?,
+        val fromStore: Boolean,
+        val geminiPending: Boolean = false,
+    )
 
     sealed interface Result {
         data class Ready(val lines: List<LyricLine>, val note: Note) : Result
@@ -89,22 +101,35 @@ object HangulLyrics {
     @Volatile
     var storeDir: Path? = null
 
-    // The -latest alias follows Google's current Flash model, so a retired
-    // model version never breaks this.
-    private const val MODEL = "gemini-flash-latest"
-    private const val MODEL_URL = "https://generativelanguage.googleapis.com/v1beta/models/$MODEL"
-    // Small requests, a few at a time: a whole song in one request took the
-    // model long enough to run into the timeout, and one bad line count costs
-    // only its own chunk.
+    private const val API_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+
+    // The -latest alias follows Google's current Flash model; the key check
+    // asks about it because it never retires.
+    private const val LATEST_MODEL = "gemini-flash-latest"
+
+    /** A model to ask, and how hard it may think first (null: its default). */
+    private data class GeminiModel(val name: String, val thinkingLevel: String?)
+
+    // Respelling lyrics needs no reasoning. The current Flash behind the
+    // -latest alias (3.8) thinks at "medium" unless told otherwise, cannot go
+    // below "low", and took over 30 seconds for one song even at "low".
+    // 3.6 Flash takes "minimal". It comes first; a model Google no longer
+    // serves, or a setting it does not take, moves on to the next for the
+    // rest of the run.
+    private val MODELS = listOf(
+        GeminiModel("gemini-3.6-flash", "minimal"),
+        GeminiModel(LATEST_MODEL, "low"),
+        GeminiModel(LATEST_MODEL, null),
+    )
+
+    @Volatile
+    private var firstModel = 0
+
+    // Small requests, a few at a time: one bad line count costs only its own
+    // chunk, and a long song is not one long wait.
     private const val MAX_LINES_PER_REQUEST = 40
     private const val PARALLEL_REQUESTS = 3
     private const val REQUEST_TIMEOUT_MS = 60_000L
-
-    // Respelling lyrics needs no reasoning, and the Flash models' default
-    // ("medium") spent most of a request thinking. "low" is the lowest level
-    // every Gemini 3 Flash takes; a model that refuses it is asked again
-    // without one (see askGemini).
-    private const val THINKING_LEVEL = "low"
     private const val STORE_VERSION = 1
     private const val TAG = "HangulLyrics"
     private const val MAX_LOGGED_WORDS = 20
@@ -119,11 +144,15 @@ object HangulLyrics {
         val method: Method,
         val geminiProblem: GeminiProblem? = null,
         val texts: List<String>,
+        /** The rules' version, kept while Gemini writes its own; see [Note.geminiPending]. */
+        val geminiPending: Boolean = false,
     )
 
     /**
      * The Hangul pronunciation of [lines]: the saved one if there is one (and
-     * [regenerate] is false), otherwise newly made and saved.
+     * [regenerate] is false), otherwise newly made and saved. With Gemini
+     * first and a key, a new one is the rules' version marked
+     * [Note.geminiPending]; [refine] then gets Gemini's.
      */
     suspend fun pronounce(
         trackId: String,
@@ -169,6 +198,18 @@ object HangulLyrics {
             }
             return ruleTexts
         }
+        // Gemini first, with a key: the rules' version right away, Gemini's
+        // written in the background ([refine]) and swapped in when it is done.
+        // Only when the rules have nothing does the listener wait for Gemini.
+        if (geminiFirst && geminiKey.isNotBlank()) {
+            rule()?.let { texts ->
+                write(key, Saved(method = Method.Rule, texts = texts, geminiPending = true))
+                return Result.Ready(
+                    LyricsTranslation.rebuild(lines, slots, texts),
+                    Note(Method.Rule, geminiProblem = null, fromStore = false, geminiPending = true),
+                )
+            }
+        }
         for (method in order) {
             val texts = when (method) {
                 Method.Rule -> rule()
@@ -211,8 +252,64 @@ object HangulLyrics {
         val saved = read(storeKey(trackId, slots))?.takeIf { it.texts.size == slots.size } ?: return null
         return Result.Ready(
             LyricsTranslation.rebuild(lines, slots, saved.texts),
-            Note(saved.method, saved.geminiProblem, fromStore = true),
+            Note(saved.method, saved.geminiProblem, fromStore = true, geminiPending = saved.geminiPending),
         )
+    }
+
+    // Gemini's versions being written, one per song and lyric sheet. They run
+    // outside the lyric panel, so closing the player does not throw away a
+    // request already paid for: the answer is saved, and read back next time.
+    private val refineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val refineMutex = Mutex()
+    private val refining = HashMap<String, Deferred<Result>>()
+
+    /**
+     * Gemini's pronunciation of [lines], to replace the rules' version
+     * [pronounce] answered with [Note.geminiPending]. Saved when it comes;
+     * when Gemini fails, the rules' version stays, marked as a stand-in, and
+     * [Result.Unavailable] says why.
+     */
+    suspend fun refine(trackId: String, lines: List<LyricLine>, geminiKey: String): Result {
+        if (geminiKey.isBlank()) return Result.Unavailable(GeminiProblem.NoKey)
+        val slots = LyricsTranslation.flatten(lines)
+        val wanted = slots.indices.filter { HangulPronunciation.needsHangul(slots[it].text) }
+        if (wanted.isEmpty()) return Result.AlreadyReadable
+        val key = storeKey(trackId, slots)
+        val job = refineMutex.withLock {
+            refining[key]?.takeIf { it.isActive }
+                ?: refineScope.async { refineNow(trackId, lines, slots, wanted, key, geminiKey.trim()) }
+                    .also { refining[key] = it }
+        }
+        val result = job.await()
+        refineMutex.withLock { if (refining[key] === job) refining.remove(key) }
+        return result
+    }
+
+    private suspend fun refineNow(
+        trackId: String,
+        lines: List<LyricLine>,
+        slots: List<LyricsTranslation.TextSlot>,
+        wanted: List<Int>,
+        key: String,
+        geminiKey: String,
+    ): Result {
+        val rules = read(key)?.takeIf { it.texts.size == slots.size && it.method == Method.Rule }?.texts
+        return when (val answer = byGemini(trackId, geminiKey, slots, wanted)) {
+            is GeminiAnswer.Texts -> {
+                val texts = if (answer.unfinished.isEmpty() || rules == null) {
+                    answer.texts
+                } else {
+                    TrackLog.d(TAG, "Gemini left ${answer.unfinished.size} line(s) unread; the rules filled them", about = trackId)
+                    answer.texts.mapIndexed { index, text -> if (index in answer.unfinished) rules[index] else text }
+                }
+                write(key, Saved(method = Method.Gemini, texts = texts))
+                Result.Ready(LyricsTranslation.rebuild(lines, slots, texts), Note(Method.Gemini, null, fromStore = false))
+            }
+            is GeminiAnswer.Problem -> {
+                rules?.let { write(key, Saved(method = Method.Rule, geminiProblem = answer.problem, texts = it)) }
+                Result.Unavailable(answer.problem)
+            }
+        }
     }
 
     // ------------------------------------------------------------------ rule
@@ -329,7 +426,7 @@ object HangulLyrics {
         Example output: ["키미노 나마에오 욘데루", "I love you 즛토"]
     """.trimIndent()
 
-    private fun geminiRequest(key: String, lines: List<String>, thinkingLevel: String?): HttpRequest {
+    private fun geminiRequest(model: GeminiModel, key: String, lines: List<String>): HttpRequest {
         val body = buildJsonObject {
             putJsonObject("systemInstruction") {
                 putJsonArray("parts") { add(buildJsonObject { put("text", INSTRUCTIONS) }) }
@@ -350,13 +447,13 @@ object HangulLyrics {
                     put("type", "ARRAY")
                     putJsonObject("items") { put("type", "STRING") }
                 }
-                if (thinkingLevel != null) {
-                    putJsonObject("thinkingConfig") { put("thinkingLevel", thinkingLevel) }
+                model.thinkingLevel?.let { level ->
+                    putJsonObject("thinkingConfig") { put("thinkingLevel", level) }
                 }
             }
         }
         return HttpRequest(
-            url = "$MODEL_URL:generateContent",
+            url = "$API_URL/${model.name}:generateContent",
             method = "POST",
             headers = mapOf("x-goog-api-key" to key, "Accept" to "application/json"),
             body = body.toString().encodeToByteArray(),
@@ -366,46 +463,72 @@ object HangulLyrics {
         )
     }
 
-    /** One chunk of lines, answered with one text per line, in order. */
+    /**
+     * One chunk of lines, answered with one text per line, in order. Goes
+     * down [MODELS] from [firstModel]: a model Google does not serve (404) or
+     * a setting it does not take (400) is skipped for the rest of the run;
+     * one that is busy or out of quota for the moment (429, 5xx) only for
+     * this chunk. No answer at all (timeout, offline) ends it: another model
+     * is behind the same connection.
+     */
     private suspend fun askGemini(trackId: String, key: String, lines: List<String>): GeminiAnswer {
         val started = MonotonicClock.nowMs()
-        var failure: String? = null
-        val onFailure: (String) -> Unit = { failure = it }
-        var response = call(geminiRequest(key, lines, THINKING_LEVEL), onFailure)
-        // A model behind the -latest alias that takes no thinking level answers
-        // 400 for it (a key problem is a 400 too, but problemOf names that).
-        if (response != null && response.code == 400 && problemOf(response) == GeminiProblem.Failed) {
-            TrackLog.d(TAG, "Gemini refused the request (${errorSummary(response)}); asking without a thinking level", about = trackId)
-            response = call(geminiRequest(key, lines, null), onFailure)
+        var lastProblem = GeminiProblem.Failed
+        var index = firstModel
+        while (index < MODELS.size) {
+            val model = MODELS[index]
+            var failure: String? = null
+            val response = call(geminiRequest(model, key, lines)) { failure = it }
+            val elapsed = MonotonicClock.nowMs() - started
+            if (response == null) {
+                TrackLog.w(TAG, "Gemini ${model.name}: no answer after ${elapsed}ms: ${failure ?: "unknown"}", about = trackId)
+                return GeminiAnswer.Problem(GeminiProblem.Failed)
+            }
+            val problem = problemOf(response)
+                ?: return readAnswer(trackId, model, response, lines.size, elapsed)
+            val why = "HTTP ${response.code} ${errorSummary(response)}"
+            val skipForRun = response.code == 404 ||
+                (response.code == 400 && problem != GeminiProblem.KeyRejected) ||
+                // A free key gets no requests at all for some models.
+                (response.code == 429 && "limit: 0" in response.text())
+            val skipForChunk = response.code == 429 || response.code >= 500
+            if (!skipForRun && !skipForChunk) {
+                TrackLog.w(TAG, "Gemini ${model.name}: $why after ${elapsed}ms", about = trackId)
+                return GeminiAnswer.Problem(problem)
+            }
+            TrackLog.d(TAG, "Gemini ${model.name}: $why; trying the next model", about = trackId)
+            // The last model always stays in reach, so one odd answer cannot switch Gemini off.
+            if (skipForRun) firstModel = minOf(MODELS.lastIndex, maxOf(firstModel, index + 1))
+            lastProblem = problem
+            index++
         }
-        val elapsed = MonotonicClock.nowMs() - started
-        val answered = response
-        if (answered == null) {
-            TrackLog.w(TAG, "Gemini: no answer after ${elapsed}ms: ${failure ?: "unknown"}", about = trackId)
-            return GeminiAnswer.Problem(GeminiProblem.Failed)
-        }
-        val problem = problemOf(answered)
-        if (problem != null) {
-            TrackLog.w(TAG, "Gemini: HTTP ${answered.code} ${errorSummary(answered)} after ${elapsed}ms", about = trackId)
-            return GeminiAnswer.Problem(problem)
-        }
+        TrackLog.w(TAG, "Gemini: every model refused ($lastProblem)", about = trackId)
+        return GeminiAnswer.Problem(lastProblem)
+    }
 
+    private fun readAnswer(
+        trackId: String,
+        model: GeminiModel,
+        response: HttpResponse,
+        expected: Int,
+        elapsed: Long,
+    ): GeminiAnswer {
         var finish: String? = null
         val texts = runCatching {
-            val root = json.parseToJsonElement(answered.text()) as JsonObject
+            val root = json.parseToJsonElement(response.text()) as JsonObject
             if ((root["promptFeedback"] as? JsonObject)?.get("blockReason") != null) {
-                TrackLog.w(TAG, "Gemini blocked the prompt after ${elapsed}ms", about = trackId)
+                TrackLog.w(TAG, "Gemini ${model.name} blocked the prompt after ${elapsed}ms", about = trackId)
                 return GeminiAnswer.Problem(GeminiProblem.Blocked)
             }
             val candidate = (root["candidates"] as? JsonArray)?.firstOrNull() as? JsonObject
             if (candidate == null) {
-                TrackLog.w(TAG, "Gemini answered no candidate after ${elapsed}ms", about = trackId)
+                TrackLog.w(TAG, "Gemini ${model.name} answered no candidate after ${elapsed}ms", about = trackId)
                 return GeminiAnswer.Problem(GeminiProblem.Blocked)
             }
             finish = (candidate["finishReason"] as? JsonPrimitive)?.contentOrNull
             if (finish != null && finish != "STOP" && finish != "MAX_TOKENS") {
                 // SAFETY, RECITATION, BLOCKLIST, PROHIBITED_CONTENT, …
-                TrackLog.w(TAG, "Gemini stopped: $finish after ${elapsed}ms", about = trackId)
+                TrackLog.w(TAG, "Gemini ${model.name} stopped: $finish after ${elapsed}ms", about = trackId)
                 return GeminiAnswer.Problem(GeminiProblem.Blocked)
             }
             val parts = ((candidate["content"] as? JsonObject)?.get("parts") as? JsonArray).orEmpty()
@@ -421,13 +544,14 @@ object HangulLyrics {
             json.decodeFromString(ListSerializer(String.serializer()), text)
         }.getOrNull()
         if (texts == null) {
-            TrackLog.w(TAG, "Gemini: unreadable answer (finish=${finish ?: "?"}) after ${elapsed}ms", about = trackId)
+            TrackLog.w(TAG, "Gemini ${model.name}: unreadable answer (finish=${finish ?: "?"}) after ${elapsed}ms", about = trackId)
             return GeminiAnswer.Problem(GeminiProblem.Failed)
         }
-        if (texts.size != lines.size) {
-            TrackLog.w(TAG, "Gemini: ${texts.size} lines back for ${lines.size} after ${elapsed}ms", about = trackId)
+        if (texts.size != expected) {
+            TrackLog.w(TAG, "Gemini ${model.name}: ${texts.size} lines back for $expected after ${elapsed}ms", about = trackId)
             return GeminiAnswer.Problem(GeminiProblem.Failed)
         }
+        TrackLog.d(TAG, "Gemini ${model.name}: $expected lines in ${elapsed}ms", about = trackId)
         return GeminiAnswer.Texts(texts.map(String::trim))
     }
 
@@ -444,7 +568,7 @@ object HangulLyrics {
         if (key.isBlank()) return KeyCheck.Rejected
         val response = call(
             HttpRequest(
-                url = MODEL_URL,
+                url = "$API_URL/$LATEST_MODEL",
                 headers = mapOf("x-goog-api-key" to key.trim(), "Accept" to "application/json"),
                 callTimeoutMs = 15_000,
                 connectTimeoutMs = 10_000,

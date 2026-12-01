@@ -177,6 +177,16 @@ interface PlayerHost {
         lines: List<LyricLine>,
     ): LyricsRomanizationResult.Romanized? = null
 
+    /**
+     * Gemini's Hangul pronunciation, for one a romanization answered with
+     * [HangulLyrics.Note.geminiPending]; see [HangulLyrics.refine]. Null where
+     * there is no Hangul mode.
+     */
+    suspend fun refineHangulLyrics(
+        trackId: String,
+        lines: List<LyricLine>,
+    ): HangulLyrics.Result? = null
+
     /** A short, non-blocking notice — a Toast on the phone. */
     fun showMessage(message: String)
 

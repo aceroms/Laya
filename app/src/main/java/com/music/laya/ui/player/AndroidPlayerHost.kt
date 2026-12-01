@@ -246,6 +246,16 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
             null
         }
 
+    override suspend fun refineHangulLyrics(
+        trackId: String,
+        lines: List<LyricLine>,
+    ): HangulLyrics.Result? =
+        if (AppSettings.hangulLyrics.value) {
+            HangulLyrics.refine(trackId, lines, AppSettings.geminiApiKey.value)
+        } else {
+            null
+        }
+
     private suspend fun hangulLyrics(
         trackId: String,
         lines: List<LyricLine>,
