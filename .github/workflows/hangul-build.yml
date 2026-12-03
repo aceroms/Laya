@@ -36,6 +36,7 @@ jobs:
     outputs:
       build: ${{ steps.decide.outputs.build }}
       upstream_tag: ${{ steps.decide.outputs.upstream_tag }}
+      upstream_ref: ${{ steps.decide.outputs.upstream_ref }}
       feature_sha: ${{ steps.decide.outputs.feature_sha }}
       marker: ${{ steps.decide.outputs.marker }}
     steps:
@@ -47,15 +48,22 @@ jobs:
         run: |
           set -euo pipefail
           upstream_tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          # Since 1.9.8 the release tag sits on the iOS build, and the Android
+          # build has its own tag (laya-1.9.8-android): build from that when it exists.
+          upstream_ref=$upstream_tag
+          if gh api "repos/$UPSTREAM/git/ref/tags/laya-$upstream_tag-android" --silent 2>/dev/null; then
+            upstream_ref="laya-$upstream_tag-android"
+          fi
           feature_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$FEATURE_BRANCH" --jq .sha)
           # Written into every release; a release already carrying it means nothing changed.
-          marker="기준: $UPSTREAM $upstream_tag · $FEATURE_BRANCH ${feature_sha:0:12}"
+          marker="기준: $UPSTREAM $upstream_ref · $FEATURE_BRANCH ${feature_sha:0:12}"
           last=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .body 2>/dev/null || true)
           build=true
           if [ "$FORCE" != "true" ] && grep -qF -- "$marker" <<<"$last"; then build=false; fi
           {
             echo "build=$build"
             echo "upstream_tag=$upstream_tag"
+            echo "upstream_ref=$upstream_ref"
             echo "feature_sha=$feature_sha"
             echo "marker=$marker"
           } >> "$GITHUB_OUTPUT"
@@ -70,7 +78,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ${{ env.UPSTREAM }}
-          ref: ${{ needs.decide.outputs.upstream_tag }}
+          ref: ${{ needs.decide.outputs.upstream_ref }}
           fetch-depth: 0
 
       - name: Check out this fork's signing key
