@@ -17,12 +17,15 @@ struct iOSApp: App {
         IosNative.shared.host = Self.customization
         IosKaraoke.shared.native = KaraokeNativeImpl()
         IosAutomix.shared.native = AutomixNativeImpl()
+        IosLyricsVideo.shared.native = LyricsVideoNativeImpl()
         _ = iOSApp.castNative // statics are lazy
         // Home-screen widgets: what they draw, and where their buttons' intents land. The engine goes along
         // so a widget tap that background-launched the app can play with no UI (iOS refuses to bring one up).
         IosWidgets.shared.host = WidgetHostImpl()
         IosWidgets.shared.engine = iOSApp.audioEngine
         LayaWidgetCommands.handler = { IosWidgets.shared.perform(command: $0) }
+        // Settings' Clear cache reaches the stream cache through this, which keeps the files being read.
+        IosCacheCleaner.shared.clearStreamCache = { StreamCache.shared.clearIdle() }
         // Music recognition's lock-screen / Dynamic Island status while it listens.
         // A launch never starts mid-listen, so any one still up was left by the last run.
         let liveActivity = RecognitionLiveActivityImpl()
@@ -72,7 +75,12 @@ final class StatusBarHost: UIViewController {
         view.addSubview(child.view)
         child.didMove(toParent: self)
         content = child
+        // Compose draws without UIScrollViews, so a tap on the status bar had nothing to scroll. This one point of
+        // scroll view at the corner takes it and tells the app (LayaScrollToTop), which scrolls the open page.
+        view.addSubview(scrollToTopProbe)
     }
+
+    private let scrollToTopProbe = ScrollToTopProbe(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
@@ -82,13 +90,45 @@ final class StatusBarHost: UIViewController {
         // keep the existing edge-to-edge canvas on iPad and compact phones.
         let safeFrame = view.window.map { view.convert($0.safeAreaLayoutGuide.layoutFrame, from: $0) }
             ?? view.safeAreaLayoutGuide.layoutFrame
-        let frame = AdaptiveContentBounds.frame(in: view.bounds, safeFrame: safeFrame,
-            isPhone: traitCollection.userInterfaceIdiom == .phone)
-        if content.view.frame != frame { content.view.frame = frame }
+        // Compose keeps the whole window. On an iPhone it is told the window's safe rectangle (IosExpandedPhone):
+        // where that shows the Duo's one-sided status column, folded or open, either way up, the app pads itself
+        // to it and puts its tabs in that strip, as BitChord's system tab bar does, instead of leaving it black
+        // (#18). It used to shrink the whole view to the rectangle, and only when unfolded.
+        let bounds = view.bounds
+        let isPhone = traitCollection.userInterfaceIdiom == .phone
+        let safe = isPhone && [safeFrame.minX, safeFrame.minY, safeFrame.width, safeFrame.height].allSatisfy({ $0.isFinite })
+            ? bounds.intersection(safeFrame) : bounds
+        let frame = safe.isNull || safe.isEmpty ? bounds : safe
+        IosExpandedPhone.shared.update(left: Double(frame.minX - bounds.minX), top: Double(frame.minY - bounds.minY),
+                                       right: Double(bounds.maxX - frame.maxX), bottom: Double(bounds.maxY - frame.maxY),
+                                       unfolded: min(bounds.width, bounds.height) >= 600)
+        if content.view.frame != bounds { content.view.frame = bounds }
     }
 
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
         view.setNeedsLayout()
+    }
+}
+
+/// The window's only scrollsToTop scroll view: kept just off its top, so iOS offers it the status bar tap, which it
+/// passes on instead of moving.
+final class ScrollToTopProbe: UIScrollView, UIScrollViewDelegate {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        showsVerticalScrollIndicator = false
+        showsHorizontalScrollIndicator = false
+        scrollsToTop = true
+        contentSize = CGSize(width: frame.width, height: frame.height + 2)
+        contentOffset = CGPoint(x: 0, y: 1)
+        delegate = self
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
+        NotificationCenter.default.post(name: Notification.Name("LayaScrollToTop"), object: nil)
+        return false
     }
 }

@@ -124,7 +124,6 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalDensity
 import org.jetbrains.compose.resources.stringArrayResource
@@ -139,7 +138,9 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.ResolvedTextDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -155,6 +156,7 @@ import com.music.laya.data.lyrics.LyricAlignment
 import com.music.laya.data.lyrics.LyricLine
 import com.music.laya.data.lyrics.LyricsSource
 import com.music.laya.data.lyrics.translationLanguageName
+import com.music.laya.data.settings.LyricsDisplayMode
 import com.music.laya.ui.haptics.Haptic
 import com.music.laya.ui.haptics.Haptics
 import com.music.laya.ui.haptics.rememberHaptics
@@ -167,6 +169,7 @@ import kotlin.math.sin
 import kotlin.random.Random
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -502,8 +505,6 @@ internal sealed interface LyricsTranslationUiState {
     data class Ready(val lines: List<LyricLine>) : LyricsTranslationUiState
     data object SameLanguage : LyricsTranslationUiState
 }
-
-internal enum class LyricsDisplayMode { Original, Romanized, Translated }
 
 private const val TRANSLATION_MOTION_MS = 540
 private const val PARTICLES_PER_VOICE = 18
@@ -2027,12 +2028,14 @@ internal fun LyricsPanel(
      * read from its top edge leaves most of the screen below the words.
      */
     centerFocus: Boolean = false,
+    /** Lyrics on screen get karaoke's neural vocal ready ([Karaoke.warm]); false leaves it until karaoke is switched on. */
+    warmKaraoke: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val panelPlaying = isPlaying && active
     // Lyrics on screen: karaoke's mic is a tap away, so its neural vocal gets
     // ready now — see [Karaoke.warm].
-    if (active) {
+    if (active && warmKaraoke) {
         DisposableEffect(Unit) {
             val release = Karaoke.lyricsShown()
             onDispose { release() }
@@ -3142,14 +3145,15 @@ private fun CurrentLyricLine(
         ) { (_, lineItem, lineText) ->
             val itemInstrumental = lineItem == null || lineItem.isGap
             val swept = lineItem?.takeIf { !itemInstrumental && it.isWordSynced }
+            val fit = Modifier.fitLyricStripLine()
             if (swept != null) {
                 SweptLyricLine(
                     line = swept,
                     clock = clock,
-                    style = voiceStyle(MaterialTheme.typography.titleMedium, text, alignEnd = false, laneLocked = false),
+                    style = voiceStyle(MaterialTheme.typography.titleMedium, lineText, alignEnd = false, laneLocked = false),
                     dimAlpha = UNSUNG_ALPHA_STRIP,
+                    modifier = fit,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                     rise = false,
                 )
             } else {
@@ -3163,8 +3167,8 @@ private fun CurrentLyricLine(
                         alignEnd = false,
                         laneLocked = false,
                     ),
+                    modifier = fit,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -3188,6 +3192,24 @@ private fun CurrentLyricLine(
                     .size(14.dp)
                     .graphicsLayer { scaleX = -1f },
             )
+        }
+    }
+}
+
+/** Fit the whole line after shaping so the dim text and its timed highlight share the same layout. */
+private fun Modifier.fitLyricStripLine(): Modifier = layout { measurable, constraints ->
+    val line = measurable.measure(constraints.copy(minWidth = 0, maxWidth = Constraints.Infinity))
+    val width = line.width.coerceIn(constraints.minWidth, constraints.maxWidth)
+    layout(width, line.height) {
+        if (line.width > width) {
+            line.placeWithLayer(0, 0) {
+                val scale = width.toFloat() / line.width
+                scaleX = scale
+                scaleY = scale
+                transformOrigin = TransformOrigin(0f, 0.5f)
+            }
+        } else {
+            line.placeRelative(0, 0)
         }
     }
 }
@@ -3261,7 +3283,7 @@ internal class LyricsTranslationUi(
 /**
  * The translation and romanization state machine behind the lyric panel:
  * which language, what has been asked for, what came back, and which version
- * is on screen. Reset per track, per target language and per lyric sheet.
+ * is on screen. Results reset per track, target language and set of lyrics.
  */
 @Composable
 internal fun rememberLyricsTranslation(
@@ -3273,7 +3295,10 @@ internal fun rememberLyricsTranslation(
     loadingText: String,
     haptics: Haptics,
 ): LyricsTranslationUi {
-    val reduceTranslationMotion by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
+    val settings = PlayerSettings
+    val reduceTranslationMotion by settings.reduceAnimation.collectAsStateWithLifecycle()
+    val retainedMode by settings.retainedLyricsMode.collectAsStateWithLifecycle()
+    val retainModeEnabled = retainedMode != null
     val configuredLocale = appLanguageTag()
     val preferredTranslation by PlayerSettings.translationLanguage.collectAsStateWithLifecycle()
     // Settings wins where it has been set; blank means follow the app. Only the
@@ -3330,16 +3355,14 @@ internal fun rememberLyricsTranslation(
     val showingTranslation = lyricsDisplayMode == LyricsDisplayMode.Translated
     val showingRomanization = lyricsDisplayMode == LyricsDisplayMode.Romanized
     var translationTransition by remember(trackId) { mutableIntStateOf(0) }
-    var translationJob by remember(trackId, translationLanguage, lyrics) {
-        mutableStateOf<Job?>(null)
-    }
-    var romanizationJob by remember(trackId, translationLanguage, lyrics, hangulMode) {
-        mutableStateOf<Job?>(null)
-    }
+    var requestJob by remember(trackId, translationLanguage, lyrics, hangulMode) { mutableStateOf<Job?>(null) }
+    // Gemini's Hangul pronunciation, waited for while the rules' version is on
+    // screen. Kept apart from [requestJob] so switching versions doesn't drop it.
+    var hangulRefineJob by remember(trackId, translationLanguage, lyrics, hangulMode) { mutableStateOf<Job?>(null) }
     DisposableEffect(trackId, translationLanguage, lyrics, hangulMode) {
         onDispose {
-            translationJob?.cancel()
-            romanizationJob?.cancel()
+            requestJob?.cancel()
+            hangulRefineJob?.cancel()
         }
     }
     val displayedLyrics = when (lyricsDisplayMode) {
@@ -3359,58 +3382,10 @@ internal fun rememberLyricsTranslation(
         LyricsDisplayMode.Original -> null
     }
     val translationScope = rememberCoroutineScope()
-    val toggleTranslation: () -> Unit = toggleTranslation@{
-        when (val state = translationState) {
-            is LyricsTranslationUiState.Ready -> {
-                lyricsDisplayMode = if (showingTranslation) {
-                    LyricsDisplayMode.Original
-                } else {
-                    LyricsDisplayMode.Translated
-                }
+    fun selectMode(mode: LyricsDisplayMode, automatic: Boolean) {
+        lyricsDisplayMode = mode
                 translationTransition++
-                haptics.play(Haptic.Select)
-            }
-            LyricsTranslationUiState.Loading -> Unit
-            LyricsTranslationUiState.SameLanguage -> {
-                haptics.play(Haptic.Tap)
-                PlayerPlatform.host.showMessage(alreadyInLanguageMessage)
-            }
-            LyricsTranslationUiState.Idle -> {
-                val source = lyrics.orEmpty()
-                if (source.isEmpty()) return@toggleTranslation
-                haptics.play(Haptic.Tap)
-                translationState = LyricsTranslationUiState.Loading
-                romanizationJob?.cancel()
-                if (romanizationState is LyricsTranslationUiState.Loading) {
-                    romanizationState = LyricsTranslationUiState.Idle
-                }
-                translationJob?.cancel()
-                translationJob = translationScope.launch {
-                    when (
-                        val result = PlayerPlatform.host.translateLyrics(
-                            trackId = trackId,
-                            lines = source,
-                            targetLanguageTag = translationLanguage,
-                        )
-                    ) {
-                        is LyricsTranslationResult.Translated -> {
-                            translationState = LyricsTranslationUiState.Ready(result.lines)
-                            lyricsDisplayMode = LyricsDisplayMode.Translated
-                            translationTransition++
-                            haptics.play(Haptic.ToggleOn)
-                        }
-                        is LyricsTranslationResult.SameLanguage -> {
-                            translationState = LyricsTranslationUiState.SameLanguage
-                            PlayerPlatform.host.showMessage(alreadyInLanguageMessage)
-                        }
-                        LyricsTranslationResult.Unavailable -> {
-                            translationState = LyricsTranslationUiState.Idle
-                            PlayerPlatform.host.showMessage(translationUnavailableMessage)
-                        }
-                    }
-                }
-            }
-        }
+        if (!automatic) settings.retainLyricsMode(mode)
     }
     // A pronunciation the rules answered while Gemini writes its own
     // (HangulLyrics.Note.geminiPending): wait for Gemini's and swap it in.
@@ -3438,73 +3413,97 @@ internal fun rememberLyricsTranslation(
             }
         }
     }
-    fun requestRomanization(regenerate: Boolean) {
-        val source = lyrics.orEmpty()
-        if (source.isEmpty()) return
-        haptics.play(Haptic.Tap)
-        romanizationState = LyricsTranslationUiState.Loading
-        translationJob?.cancel()
-        if (translationState is LyricsTranslationUiState.Loading) {
-            translationState = LyricsTranslationUiState.Idle
+    // [regenerate]: this song's Hangul pronunciation made again, past the saved one.
+    fun requestMode(mode: LyricsDisplayMode, automatic: Boolean = false, regenerate: Boolean = false) {
+        if (mode == LyricsDisplayMode.Original || (automatic && requestJob?.isActive == true)) return
+        val isTranslation = mode == LyricsDisplayMode.Translated
+        val currentState = if (isTranslation) translationState else romanizationState
+        val alreadyAvailableMessage = when {
+            isTranslation -> alreadyInLanguageMessage
+            hangulMode -> hangulReadableMessage
+            else -> alreadyRomanizedMessage
         }
-        romanizationJob?.cancel()
-        romanizationJob = translationScope.launch {
-            val result = if (regenerate) {
-                PlayerPlatform.host.regenerateRomanization(trackId, source, translationLanguage)
-            } else {
-                PlayerPlatform.host.romanizeLyrics(
-                    trackId = trackId,
-                    lines = source,
-                    targetLanguageTag = translationLanguage,
-                )
-            }
-            when (result) {
-                is LyricsRomanizationResult.Romanized -> {
-                    romanizationState = LyricsTranslationUiState.Ready(result.lines)
-                    hangulNote = result.hangul
-                    lyricsDisplayMode = LyricsDisplayMode.Romanized
-                    translationTransition++
-                    haptics.play(Haptic.ToggleOn)
-                    // Gemini was asked first but the rules answered: say why, once, as it is made.
-                    val note = result.hangul
-                    val problem = note?.geminiProblem
-                    if (note != null && problem != null && !note.fromStore) {
-                        geminiProblemMessages[problem]?.let(PlayerPlatform.host::showMessage)
-                    }
-                    if (note?.geminiPending == true) awaitGeminiVersion(source)
-                }
-                LyricsRomanizationResult.AlreadyRomanized -> {
-                    romanizationState = LyricsTranslationUiState.SameLanguage
-                    PlayerPlatform.host.showMessage(if (hangulMode) hangulReadableMessage else alreadyRomanizedMessage)
-                }
-                LyricsRomanizationResult.Unavailable -> {
-                    romanizationState = LyricsTranslationUiState.Idle
-                    PlayerPlatform.host.showMessage(
-                        if (hangulMode) hangulUnavailableMessage else romanizationUnavailableMessage,
-                    )
-                }
-            }
+        val unavailableMessage = when {
+            isTranslation -> translationUnavailableMessage
+            hangulMode -> hangulUnavailableMessage
+            else -> romanizationUnavailableMessage
         }
-    }
-    val toggleRomanization: () -> Unit = toggleRomanization@{
-        when (romanizationState) {
+        fun setState(state: LyricsTranslationUiState) {
+            if (isTranslation) translationState = state else romanizationState = state
+        }
+        fun cancelOtherRequest() {
+            requestJob?.cancel()
+            if (translationState is LyricsTranslationUiState.Loading) translationState = LyricsTranslationUiState.Idle
+            if (romanizationState is LyricsTranslationUiState.Loading) romanizationState = LyricsTranslationUiState.Idle
+        }
+        when (if (regenerate && !isTranslation) LyricsTranslationUiState.Idle else currentState) {
             is LyricsTranslationUiState.Ready -> {
-                lyricsDisplayMode = if (showingRomanization) {
-                    LyricsDisplayMode.Original
-                } else {
-                    LyricsDisplayMode.Romanized
-                }
-                translationTransition++
-                haptics.play(Haptic.Select)
+                if (!automatic) cancelOtherRequest()
+                val next = if (!automatic && lyricsDisplayMode == mode) LyricsDisplayMode.Original else mode
+                selectMode(next, automatic)
+                if (!automatic) haptics.play(Haptic.Select)
             }
             LyricsTranslationUiState.Loading -> Unit
-            LyricsTranslationUiState.SameLanguage -> {
+            LyricsTranslationUiState.SameLanguage -> if (!automatic) {
                 haptics.play(Haptic.Tap)
-                PlayerPlatform.host.showMessage(if (hangulMode) hangulReadableMessage else alreadyRomanizedMessage)
+                PlayerPlatform.host.showMessage(alreadyAvailableMessage)
             }
-            LyricsTranslationUiState.Idle -> requestRomanization(regenerate = false)
+            LyricsTranslationUiState.Idle -> {
+                val source = lyrics.orEmpty()
+                if (source.isEmpty()) return
+                if (!automatic) haptics.play(Haptic.Tap)
+                cancelOtherRequest()
+                if (!isTranslation) hangulRefineJob?.cancel()
+                setState(LyricsTranslationUiState.Loading)
+                requestJob = translationScope.launch {
+                    var hangul: HangulLyrics.Note? = null
+                    val result = if (isTranslation) {
+                        when (val answer = PlayerPlatform.host.translateLyrics(trackId, source, translationLanguage)) {
+                            is LyricsTranslationResult.Translated -> LyricsTranslationUiState.Ready(answer.lines)
+                            is LyricsTranslationResult.SameLanguage -> LyricsTranslationUiState.SameLanguage
+                            LyricsTranslationResult.Unavailable -> LyricsTranslationUiState.Idle
+                }
+                } else {
+                        val answer = if (regenerate) {
+                            PlayerPlatform.host.regenerateRomanization(trackId, source, translationLanguage)
+                        } else {
+                            PlayerPlatform.host.romanizeLyrics(trackId, source, translationLanguage)
+                        }
+                        when (answer) {
+                            is LyricsRomanizationResult.Romanized -> {
+                                hangul = answer.hangul
+                                LyricsTranslationUiState.Ready(answer.lines)
+                            }
+                            LyricsRomanizationResult.AlreadyRomanized -> LyricsTranslationUiState.SameLanguage
+                            LyricsRomanizationResult.Unavailable -> LyricsTranslationUiState.Idle
+                }
+            }
+                    ensureActive()
+                    setState(result)
+                    if (!isTranslation) hangulNote = hangul
+                    when (result) {
+                        is LyricsTranslationUiState.Ready -> {
+                            selectMode(mode, automatic)
+                            if (!automatic) haptics.play(Haptic.ToggleOn)
+                        }
+                        LyricsTranslationUiState.SameLanguage ->
+                            if (!automatic) PlayerPlatform.host.showMessage(alreadyAvailableMessage)
+                        LyricsTranslationUiState.Idle ->
+                            if (!automatic) PlayerPlatform.host.showMessage(unavailableMessage)
+            LyricsTranslationUiState.Loading -> Unit
+                        }
+                    // Gemini was asked first but the rules answered: say why, once, as it is made.
+                    val problem = hangul?.geminiProblem
+                    if (hangul != null && problem != null && !hangul.fromStore) {
+                        geminiProblemMessages[problem]?.let(PlayerPlatform.host::showMessage)
+                    }
+                    if (hangul?.geminiPending == true) {
+                        hangulRefineJob = translationScope.launch { awaitGeminiVersion(source) }
+                    }
+                    }
+                }
+            }
         }
-    }
     // Held on the romanization button: this song's Hangul pronunciation made
     // again, past the saved one — after a Gemini key is added, or when the
     // rules' version was only standing in.
@@ -3514,7 +3513,7 @@ internal fun rememberLyricsTranslation(
         regenerate@{
             if (romanizationState is LyricsTranslationUiState.Loading || lyrics.isNullOrEmpty()) return@regenerate
             PlayerPlatform.host.showMessage(hangulRemakingMessage)
-            requestRomanization(regenerate = true)
+            requestMode(LyricsDisplayMode.Romanized, regenerate = true)
         }
     }
     // A song whose Hangul pronunciation was made before opens with it, read
@@ -3534,8 +3533,16 @@ internal fun rememberLyricsTranslation(
         }
         // Left before Gemini's version came: pick it up (or the request still running).
         if (saved.hangul?.geminiPending == true) {
-            romanizationJob?.cancel()
-            romanizationJob = translationScope.launch { awaitGeminiVersion(source) }
+            hangulRefineJob?.cancel()
+            hangulRefineJob = translationScope.launch { awaitGeminiVersion(source) }
+        }
+    }
+    LaunchedEffect(trackId, translationLanguage, lyrics, retainModeEnabled) {
+        val mode = settings.retainedLyricsMode.value ?: return@LaunchedEffect
+        if (lyricsDisplayMode != LyricsDisplayMode.Original) {
+            settings.retainLyricsMode(lyricsDisplayMode)
+        } else {
+            requestMode(mode, automatic = true)
         }
     }
     // The one line that sits above the scrubber while the lyrics are open: which
@@ -3577,8 +3584,8 @@ internal fun rememberLyricsTranslation(
         transition = translationTransition,
         reduceMotion = reduceTranslationMotion,
         status = status,
-        toggleTranslation = toggleTranslation,
-        toggleRomanization = toggleRomanization,
+        toggleTranslation = { requestMode(LyricsDisplayMode.Translated) },
+        toggleRomanization = { requestMode(LyricsDisplayMode.Romanized) },
         regenerateRomanization = regenerateRomanization,
     )
 }

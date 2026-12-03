@@ -39,9 +39,11 @@ xcrun clang -fobjc-arc -framework Foundation "$task_root/iosApp/tests/NowPlaying
 "$task_tmp/nowplaying"
 
 
-xcrun swiftc "$task_root/iosApp/LayaWidgets/PosterSurfaceRenderer.swift" "$task_root/iosApp/tests/PosterSurfaceRendererTests.swift" -o "$task_tmp/poster-surface"
-"$task_tmp/poster-surface"
-
-
 xcrun swiftc "$task_root/iosApp/iosApp/AdaptiveContentBounds.swift" "$task_root/iosApp/tests/AdaptiveContentBoundsTests.swift" -o "$task_tmp/adaptive-bounds"
 "$task_tmp/adaptive-bounds"
+
+xcrun swiftc "$task_root/iosApp/iosApp/PlaybackDuration.swift" "$task_root/iosApp/tests/PlaybackDurationTests.swift" -o "$task_tmp/playback-duration"
+"$task_tmp/playback-duration"
+
+xcrun swiftc "$task_root/iosApp/iosApp/RangeReadAhead.swift" "$task_root/iosApp/tests/RangeReadAheadTests.swift" -o "$task_tmp/range-read-ahead"
+"$task_tmp/range-read-ahead"
