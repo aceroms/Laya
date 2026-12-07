@@ -165,6 +165,7 @@ import com.music.laya.ui.haptics.rememberHaptics
 import com.music.laya.ui.icons.LayaIcons
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.laya.data.canvas.CanvasSource
+import com.music.laya.data.lyrics.HangulLyrics
 import com.music.laya.data.lyrics.LyricLine
 import com.music.laya.data.lyrics.LyricsSource
 import com.music.laya.data.settings.LastPlayerScreen
@@ -1053,6 +1054,10 @@ fun NowPlayingScreen(
         loadingText = lyricsLoadingText,
         haptics = haptics,
     )
+    // So a saved Hangul pronunciation can be listed by the song's name.
+    LaunchedEffect(song.videoId, song.title, song.artist) {
+        HangulLyrics.nameTrack(song.videoId, song.title, song.artist)
+    }
     // Handed to the lock screens, which show the same version under the same lines.
     LaunchedEffect(song.videoId, lyricsTranslation.subLines) {
         LyricsOnShow.subLines.value = lyricsTranslation.subLines?.let { song.videoId to it }
@@ -2252,6 +2257,7 @@ fun NowPlayingScreen(
                                 LyricsPanel(
                                     lines = lyrics.orEmpty(),
                                     subLines = lyricsTranslation.subLines,
+                                    subLinesArePronunciation = lyricsTranslation.showingRomanization,
                                     trackKey = song.videoId,
                                     playhead = lyricsPlayhead,
                                     looking = !lyricsUnavailable,
@@ -3769,6 +3775,7 @@ fun NowPlayingScreen(
                                     LyricsPanel(
                                         lines = lyrics.orEmpty(),
                                         subLines = lyricsTranslation.subLines,
+                                        subLinesArePronunciation = lyricsTranslation.showingRomanization,
                                         trackKey = song.videoId,
                                         playhead = lyricsPlayhead,
                                         looking = !lyricsUnavailable,

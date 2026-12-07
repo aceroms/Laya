@@ -128,6 +128,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalDensity
 import org.jetbrains.compose.resources.stringArrayResource
 import org.jetbrains.compose.resources.stringResource
+import org.jetbrains.compose.resources.getString
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextLayoutResult
@@ -157,6 +158,7 @@ import com.music.laya.data.lyrics.LyricLine
 import com.music.laya.data.lyrics.LyricsSource
 import com.music.laya.data.lyrics.translationLanguageName
 import com.music.laya.data.settings.LyricsDisplayMode
+import com.music.laya.data.settings.LyricsTapSeek
 import com.music.laya.ui.haptics.Haptic
 import com.music.laya.ui.haptics.Haptics
 import com.music.laya.ui.haptics.rememberHaptics
@@ -208,8 +210,14 @@ private fun voiceStyle(
     text: String,
     alignEnd: Boolean,
     laneLocked: Boolean,
+    /** The lyrics are centred (a setting); never a duet's, whose voices keep their sides. */
+    centered: Boolean = false,
 ): TextStyle = base.copy(
-    textAlign = if (alignsRight(text, alignEnd, laneLocked)) TextAlign.Right else TextAlign.Left,
+    textAlign = when {
+        centered -> TextAlign.Center
+        alignsRight(text, alignEnd, laneLocked) -> TextAlign.Right
+        else -> TextAlign.Left
+    },
     textDirection = if (isRtl(text)) androidx.compose.ui.text.style.TextDirection.Rtl else androidx.compose.ui.text.style.TextDirection.Ltr,
 )
 
@@ -363,6 +371,13 @@ private val DUET_LANE = 44.dp
  */
 private val GAP_ROW_HEIGHT = 40.dp
 private val GAP_ROW_SPACING = 16.dp
+
+/**
+ * How far down the portrait panel the sung line is held when the "current
+ * line in the middle" setting is on: a little above half, where the eye takes
+ * the middle to be — the true middle reads as sitting low.
+ */
+private const val OPTICAL_MIDDLE = 0.42f
 
 /**
  * How the stack falls away either side of the line being sung.
@@ -807,6 +822,8 @@ private fun SweptLyricLine(
     translationProgress: State<Float>? = null,
     /** What the words are set in — see [PanelVoice] for which lines differ. */
     color: Color = Color.White,
+    /** Set in the middle of the row; see [voiceStyle]. */
+    centered: Boolean = false,
 ) {
     var layout by remember(line) { mutableStateOf<TextLayoutResult?>(null) }
 
@@ -910,8 +927,12 @@ private fun SweptLyricLine(
 
     val right = alignsRight(line.text, alignEnd, laneLocked)
     Box(
-        modifier.lyricParticles(layout, translationProgress, glowRoom),
-        contentAlignment = if (right) AbsoluteAlignment.TopRight else AbsoluteAlignment.TopLeft,
+        modifier.lyricParticles(layout, translationProgress, glowRoom, centered),
+        contentAlignment = when {
+            centered -> Alignment.TopCenter
+            right -> AbsoluteAlignment.TopRight
+            else -> AbsoluteAlignment.TopLeft
+        },
     ) {
         Text(
             text = customizedLyricText(line.text, style.fontSize.value),
@@ -1839,6 +1860,8 @@ private fun Modifier.lyricParticles(
     layout: TextLayoutResult?,
     progress: State<Float>?,
     room: Dp,
+    /** The text sits in the middle of this box rather than at its left. */
+    centered: Boolean = false,
 ): Modifier {
     if (layout == null || progress == null) return this
     return drawWithCache {
@@ -1846,10 +1869,11 @@ private fun Modifier.lyricParticles(
         val candidates = text.indices.filter { text[it].isLetterOrDigit() }
         val random = Random(text.hashCode())
         val inset = room.toPx()
+        val shift = if (centered) ((size.width - layout.size.width - 2f * inset) / 2f).coerceAtLeast(0f) else 0f
         val particles = candidates.shuffled(random).take(PARTICLES_PER_VOICE).map { index ->
             val glyph = layout.getBoundingBox(index)
             TranslationParticle(
-                anchor = glyph.center + Offset(inset, inset),
+                anchor = glyph.center + Offset(inset + shift, inset),
                 drift = Offset((random.nextFloat() - 0.5f) * 12.dp.toPx(),
                     -(5f + random.nextFloat() * 11f).dp.toPx()),
                 radius = (0.65f + random.nextFloat() * 0.65f).dp.toPx(),
@@ -2030,6 +2054,11 @@ internal fun LyricsPanel(
     centerFocus: Boolean = false,
     /** Lyrics on screen get karaoke's neural vocal ready ([Karaoke.warm]); false leaves it until karaoke is switched on. */
     warmKaraoke: Boolean = true,
+    /**
+     * [subLines] are a pronunciation (a romanization) rather than a
+     * translation: what the "pronunciation large" setting puts first.
+     */
+    subLinesArePronunciation: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val panelPlaying = isPlaying && active
@@ -2105,6 +2134,20 @@ internal fun LyricsPanel(
     val reduceDynamicBlur by PlayerSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
     val lyricsBlur by PlayerSettings.lyricsBlur.collectAsStateWithLifecycle()
     val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
+    val tapSeek by PlayerSettings.lyricsTapSeek.collectAsStateWithLifecycle()
+    val focusCenteredSetting by PlayerSettings.lyricsFocusCentered.collectAsStateWithLifecycle()
+    val centerLinesSetting by PlayerSettings.lyricsCentered.collectAsStateWithLifecycle()
+    val pronunciationLarge by PlayerSettings.pronunciationLarge.collectAsStateWithLifecycle()
+    // Centred lines, except in a duet: its two voices keep their sides.
+    val centerLines = centerLinesSetting && !duet
+    // The pronunciation large with the original small above it — once it is
+    // the version on screen, not while a translation is still folding away.
+    val pronunciationFirst = pronunciationLarge && subLinesArePronunciation &&
+        subLines != null && subReveal.lines === subLines
+    // One tap that does not seek brings the controls back, as a tap on the
+    // panel's lower half always has. Read through this so the gesture below
+    // need not restart when the lambda is made again.
+    val revealTap by rememberUpdatedState(onBottomHalfTap)
 
     val glowing = !reduceAnimation && !reduceDynamicBlur && lyricsBlur &&
         renderEffectBlurSupported
@@ -2179,18 +2222,29 @@ internal fun LyricsPanel(
     // every line while the reader's place in the song is unchanged, and a reset
     // here would snap the panel back to the top mid-read.
     var placed by remember(trackKey) { mutableStateOf(false) }
+    // The portrait panel, which otherwise reads from its top: with the
+    // setting on, the line is held where the eye takes the middle to be — a
+    // little above the true middle, which looks low.
+    val focusAt = if (!centerFocus && focusCenteredSetting) OPTICAL_MIDDLE else null
     // Unsynced text has no line to hold anywhere, and centred it would only
     // open with half a screen of nothing above the first verse.
-    val centered = centerFocus && isSynced
+    val centered = (centerFocus || focusAt != null) && isSynced
+    // Measured against the panel at its tallest, so the line stays put on
+    // screen while the player's controls slide in under it and shorten it.
+    var tallestViewport by remember(listState) { mutableIntStateOf(0) }
+    LaunchedEffect(viewportHeight) {
+        if (viewportHeight > tallestViewport) tallestViewport = viewportHeight
+    }
     // Where a row [size] tall has to sit, in the list's own item offsets, to be
-    // the line being read: its top on the top padding, or its middle on the
-    // middle of the viewport.
+    // the line being read: its top on the top padding, its middle on the
+    // middle of the viewport, or its middle at [focusAt] of the way down.
     val focusOffset: (Int) -> Int = { size ->
-        if (!centered) {
-            0
-        } else {
-            val info = listState.layoutInfo
-            (info.viewportStartOffset + info.viewportEndOffset) / 2 - size / 2
+        val info = listState.layoutInfo
+        when {
+            !centered -> 0
+            focusAt != null -> info.viewportStartOffset +
+                (maxOf(tallestViewport, info.viewportSize.height) * focusAt).roundToInt() - size / 2
+            else -> (info.viewportStartOffset + info.viewportEndOffset) / 2 - size / 2
         }
     }
     // Nothing resets [browsing] off [controlsOpen] any more. It used to, so
@@ -2292,7 +2346,18 @@ internal fun LyricsPanel(
             // the list — and picking leaves them nothing at all: the gesture
             // below takes taps at the initial pass, so while a pick is open it
             // would swallow every choice before the row ever saw it.
-            .revealLyricsControlsOnTap(!controlsOpen && !picking, onBottomHalfTap)
+            .then(
+                if (tapSeek == LyricsTapSeek.Single) {
+                    Modifier.revealLyricsControlsOnTap(!controlsOpen && !picking, onBottomHalfTap)
+                } else {
+                    // A line answers a single tap itself (below), so this only
+                    // hears the space between and past the lines.
+                    Modifier.pointerInput(controlsOpen, picking) {
+                        if (controlsOpen || picking) return@pointerInput
+                        detectTapGestures(onTap = { revealTap() })
+                    }
+                },
+            )
             .fadingEdges(),
         // Each row carries GLOW_ROOM of its own inset for the halo, so the
         // list hands that much back — otherwise the lines would sit a glow's
@@ -2300,10 +2365,11 @@ internal fun LyricsPanel(
         // Centred, half the viewport above the first line, so that it too can
         // be brought to the middle.
         contentPadding = PaddingValues(
-            top = if (centered) {
-                with(LocalDensity.current) { viewportHeight.toDp() } * 0.5f
-            } else {
-                40.dp - GLOW_ROOM
+            top = when {
+                centered && focusAt != null ->
+                    with(LocalDensity.current) { maxOf(tallestViewport, viewportHeight).toDp() } * focusAt
+                centered -> with(LocalDensity.current) { viewportHeight.toDp() } * 0.5f
+                else -> 40.dp - GLOW_ROOM
             },
             bottom = with(LocalDensity.current) { viewportHeight.toDp() } * 0.8f,
             start = PLAYER_GUTTER - GLOW_ROOM,
@@ -2411,8 +2477,9 @@ internal fun LyricsPanel(
                 )
                 val instrumental = stringResource(Res.string.instrumental)
                 Box(
-                    contentAlignment = Alignment.CenterStart,
+                    contentAlignment = if (centerLines) Alignment.Center else Alignment.CenterStart,
                     modifier = Modifier
+                        .then(if (centerLines) Modifier.fillMaxWidth() else Modifier)
                         .height((GAP_ROW_HEIGHT + GAP_ROW_SPACING) * swell)
                         .clipToBounds(),
                 ) {
@@ -2423,7 +2490,18 @@ internal fun LyricsPanel(
                         // A gap is nothing to pick, so it only ever seeks — and
                         // not even that while a pick is open, where a stray tap
                         // in the silence would jump the song.
-                        .clickable(enabled = isSynced && !picking) { onSeekToLine(line.timeMs) }
+                        .then(
+                            when (tapSeek) {
+                                LyricsTapSeek.Single ->
+                                    Modifier.clickable(enabled = isSynced && !picking) { onSeekToLine(line.timeMs) }
+                                LyricsTapSeek.Double -> Modifier.combinedClickable(
+                                    enabled = isSynced && !picking,
+                                    onDoubleClick = { onSeekToLine(line.timeMs) },
+                                    onClick = { revealTap() },
+                                )
+                                LyricsTapSeek.Off -> Modifier
+                            },
+                        )
                         // Matches the inset every sung line carries, so the
                         // rhythm of the list doesn't break at a break.
                         .padding(GLOW_ROOM)
@@ -2435,7 +2513,7 @@ internal fun LyricsPanel(
                             val grow = GAP_REST_SCALE + (1f - GAP_REST_SCALE) * swell
                             scaleX = grow
                             scaleY = grow
-                            transformOrigin = TransformOrigin(0f, 0.5f)
+                            transformOrigin = TransformOrigin(if (centerLines) 0.5f else 0f, 0.5f)
                             alpha = lineAlpha * swell
                         }
                         .drawBehind {
@@ -2465,19 +2543,24 @@ internal fun LyricsPanel(
                 }
             } else {
                 val alignEnd = duet && line.alignment == LyricAlignment.End
+                val lineAlign = when {
+                    alignEnd -> TextAlign.End
+                    centerLines -> TextAlign.Center
+                    else -> TextAlign.Start
+                }
                 val style = if (isSynced) {
                     MaterialTheme.typography.headlineLarge.copy(
                         fontSize = 34.sp,
                         lineHeight = 41.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        textAlign = if (alignEnd) TextAlign.End else TextAlign.Start,
+                        textAlign = lineAlign,
                     )
                 } else {
                     MaterialTheme.typography.headlineMedium.copy(
                         fontSize = 30.sp,
                         lineHeight = 38.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        textAlign = if (alignEnd) TextAlign.End else TextAlign.Start,
+                        textAlign = lineAlign,
                     )
                 }
                 // The stack sits fractionally back and the playing line comes
@@ -2534,7 +2617,14 @@ internal fun LyricsPanel(
                     .graphicsLayer {
                         scaleX = scale
                         scaleY = scale
-                        transformOrigin = TransformOrigin(if (alignEnd) 1f else 0f, 0.5f)
+                        transformOrigin = TransformOrigin(
+                            when {
+                                alignEnd -> 1f
+                                centerLines -> 0.5f
+                                else -> 0f
+                            },
+                            0.5f,
+                        )
                         alpha = lineAlpha
                         // Held back against the list's own movement: the list
                         // has already taken this row part of the way, so giving
@@ -2583,21 +2673,32 @@ internal fun LyricsPanel(
                     // lines, choose while picking — so an unsynced row still
                     // passes taps through to the panel behind it.
                     .then(
+                        //
+                        // How a tap seeks is a setting ([LyricsTapSeek]): on
+                        // one tap, as it always has; on two, so reading along
+                        // with a finger on the glass cannot jump the song; or
+                        // never. A single tap that does not seek brings the
+                        // controls back, like a tap anywhere else on the panel.
                         if (canPick) {
                             Modifier.combinedClickable(
                                 enabled = picking || isSynced,
                                 interactionSource = interaction,
                                 indication = LocalIndication.current,
                                 onLongClick = { onPickLine(index) },
+                                onDoubleClick = if (!picking && tapSeek == LyricsTapSeek.Double) {
+                                    { onSeekToLine(line.timeMs) }
+                                } else {
+                                    null
+                                },
                                 onClick = {
-                                    if (picking) {
-                                        onTogglePick(index)
-                                    } else {
-                                        onSeekToLine(line.timeMs)
+                                    when {
+                                        picking -> onTogglePick(index)
+                                        tapSeek == LyricsTapSeek.Single -> onSeekToLine(line.timeMs)
+                                        else -> revealTap()
                                     }
                                 },
                             )
-                        } else {
+                        } else if (tapSeek == LyricsTapSeek.Single) {
                             // Where a card cannot be made there is nothing to
                             // pick, and a long press that did nothing would be
                             // the only sign of it — so the row keeps the plain
@@ -2607,6 +2708,18 @@ internal fun LyricsPanel(
                                 interactionSource = interaction,
                                 indication = LocalIndication.current,
                             ) { onSeekToLine(line.timeMs) }
+                        } else {
+                            Modifier.combinedClickable(
+                                enabled = isSynced,
+                                interactionSource = interaction,
+                                indication = LocalIndication.current,
+                                onDoubleClick = if (tapSeek == LyricsTapSeek.Double) {
+                                    { onSeekToLine(line.timeMs) }
+                                } else {
+                                    null
+                                },
+                                onClick = { revealTap() },
+                            )
                         },
                     )
                 // Lead and answering vocal are one row: they are one line of
@@ -2661,29 +2774,25 @@ internal fun LyricsPanel(
                         label = "backingOpen",
                     )
                 }
+                // A line the service handed back unchanged ("falling down" in a
+                // Korean song) gets no second copy of itself.
+                val subLine = sub?.takeIf { it.text.differsFrom(line.text) }
+                // Only the rows actually in front of the reader get the
+                // particle pass. Sixty rows' worth of glyph boxes is a
+                // layout walk per frame for text nobody is looking at.
+                val particles = translationProgress.takeIf {
+                    if (isSynced) abs(index - focusLine) <= 1 else index < 4
+                }
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                 Column(modifier = shape) {
-                    PanelVoice(
-                        line = line,
-                        clock = clock,
-                        style = voiceStyle(style, line.text, alignEnd, duet),
-                        isActive = isActive,
-                        sung = sung,
-                        synced = isSynced,
-                        browsing = browsing,
-                        glowAlpha = glow,
-                        room = GLOW_ROOM,
-                        alignEnd = alignEnd,
-                        laneLocked = duet,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    // A line the service handed back unchanged ("falling
-                    // down" in a Korean song) gets no second copy of itself.
-                    sub?.takeIf { it.text.differsFrom(line.text) }?.let { subLine ->
+                    if (pronunciationFirst && subLine != null) {
+                        // The pronunciation is the line to sing, so it takes the
+                        // lead's size, glow and sweep; the original sits small
+                        // above it, tucked down into its glow inset.
                         PanelVoice(
-                            line = subLine,
+                            line = line,
                             clock = clock,
-                            style = voiceStyle(subStyle, subLine.text, alignEnd, duet),
+                            style = voiceStyle(subStyle, line.text, alignEnd, duet, centerLines),
                             isActive = isActive,
                             sung = sung,
                             synced = isSynced,
@@ -2692,13 +2801,63 @@ internal fun LyricsPanel(
                             room = 0.dp,
                             alignEnd = alignEnd,
                             laneLocked = duet,
+                            centered = centerLines,
                             rise = false,
-                            // Only the rows actually in front of the reader get the
-                            // particle pass. Sixty rows' worth of glyph boxes is a
-                            // layout walk per frame for text nobody is looking at.
-                            translationProgress = translationProgress.takeIf {
-                                if (isSynced) abs(index - focusLine) <= 1 else index < 4
-                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .revealBelow(subReveal.progress)
+                                .padding(start = GLOW_ROOM, end = GLOW_ROOM, top = GLOW_ROOM)
+                                .offset(y = SUB_LYRIC_TUCK)
+                                .graphicsLayer { alpha = SUB_LYRIC_ALPHA },
+                        )
+                        PanelVoice(
+                            line = subLine,
+                            clock = clock,
+                            style = voiceStyle(style, subLine.text, alignEnd, duet, centerLines),
+                            isActive = isActive,
+                            sung = sung,
+                            synced = isSynced,
+                            browsing = browsing,
+                            glowAlpha = glow,
+                            room = GLOW_ROOM,
+                            alignEnd = alignEnd,
+                            laneLocked = duet,
+                            centered = centerLines,
+                            translationProgress = particles,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                    PanelVoice(
+                        line = line,
+                        clock = clock,
+                        style = voiceStyle(style, line.text, alignEnd, duet, centerLines),
+                        isActive = isActive,
+                        sung = sung,
+                        synced = isSynced,
+                        browsing = browsing,
+                        glowAlpha = glow,
+                        room = GLOW_ROOM,
+                        alignEnd = alignEnd,
+                        laneLocked = duet,
+                        centered = centerLines,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    subLine?.let { pronunciation ->
+                        PanelVoice(
+                            line = pronunciation,
+                            clock = clock,
+                            style = voiceStyle(subStyle, pronunciation.text, alignEnd, duet, centerLines),
+                            isActive = isActive,
+                            sung = sung,
+                            synced = isSynced,
+                            browsing = browsing,
+                            glowAlpha = 0f,
+                            room = 0.dp,
+                            alignEnd = alignEnd,
+                            laneLocked = duet,
+                            centered = centerLines,
+                            rise = false,
+                            translationProgress = particles,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .revealBelow(subReveal.progress)
@@ -2708,6 +2867,7 @@ internal fun LyricsPanel(
                                 .offset(y = -SUB_LYRIC_TUCK)
                                 .graphicsLayer { alpha = SUB_LYRIC_ALPHA },
                         )
+                    }
                     }
                     line.background?.let { backing ->
                         Column(
@@ -2721,7 +2881,7 @@ internal fun LyricsPanel(
                                 style = voiceStyle(style.copy(
                                     fontSize = BACKING_FONT_SIZE,
                                     lineHeight = BACKING_LINE_HEIGHT,
-                                ), backing.text, alignEnd, duet),
+                                ), backing.text, alignEnd, duet, centerLines),
                                 isActive = isActive,
                                 sung = sung,
                                 synced = isSynced,
@@ -2734,6 +2894,7 @@ internal fun LyricsPanel(
                                 room = 0.dp,
                                 alignEnd = alignEnd,
                                 laneLocked = duet,
+                                centered = centerLines,
                                 rise = false,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -2752,7 +2913,7 @@ internal fun LyricsPanel(
                                         style = voiceStyle(subStyle.copy(
                                             fontSize = SUB_BACKING_FONT_SIZE,
                                             lineHeight = SUB_BACKING_LINE_HEIGHT,
-                                        ), subBacking.text, alignEnd, duet),
+                                        ), subBacking.text, alignEnd, duet, centerLines),
                                         isActive = isActive,
                                         sung = sung,
                                         synced = isSynced,
@@ -2761,6 +2922,7 @@ internal fun LyricsPanel(
                                         room = 0.dp,
                                         alignEnd = alignEnd,
                                         laneLocked = duet,
+                                        centered = centerLines,
                                         rise = false,
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -2806,6 +2968,8 @@ private fun PanelVoice(
     /** When true, alignment is driven by lane (duet) not text direction. */
     laneLocked: Boolean = false,
     translationProgress: State<Float>? = null,
+    /** Set in the middle of the row; see [voiceStyle]. */
+    centered: Boolean = false,
     /**
      * Whether words lift off the line as they are sung. Only the lead does:
      * on the small lines under it — the answering voice, a translation — the
@@ -2851,6 +3015,7 @@ private fun PanelVoice(
             laneLocked = laneLocked,
             translationProgress = translationProgress,
             color = color,
+            centered = centered,
         )
     } else if (line.isWordSynced) {
         // Browsing: keep the sweep so sung lines stay fully lit and unsung
@@ -2874,6 +3039,7 @@ private fun PanelVoice(
             laneLocked = laneLocked,
             translationProgress = translationProgress,
             color = color,
+            centered = centered,
         )
     } else {
         // No word timings, so there is no sweep to light the words as they are
@@ -3402,6 +3568,12 @@ internal fun rememberLyricsTranslation(
                 romanizationState = LyricsTranslationUiState.Ready(refined.lines)
                 hangulNote = refined.note
                 if (lyricsDisplayMode == LyricsDisplayMode.Romanized) translationTransition++
+                // Part of it is still the rules': say so, and how to try those lines again.
+                if (refined.note.ruleLines > 0) {
+                    PlayerPlatform.host.showMessage(
+                        getString(Res.string.hangul_mixed_message, refined.note.ruleLines.toString()),
+                    )
+                }
             }
             is HangulLyrics.Result.Unavailable -> {
                 val problem = refined.geminiProblem ?: HangulLyrics.GeminiProblem.Failed
@@ -3497,6 +3669,12 @@ internal fun rememberLyricsTranslation(
                     if (hangul != null && problem != null && !hangul.fromStore) {
                         geminiProblemMessages[problem]?.let(PlayerPlatform.host::showMessage)
                     }
+                    // Gemini's, with some lines the rules had to fill.
+                    if (hangul != null && hangul.ruleLines > 0 && !hangul.fromStore && !hangul.geminiPending) {
+                        PlayerPlatform.host.showMessage(
+                            getString(Res.string.hangul_mixed_message, hangul.ruleLines.toString()),
+                        )
+                    }
                     if (hangul?.geminiPending == true) {
                         hangulRefineJob = translationScope.launch { awaitGeminiVersion(source) }
                     }
@@ -3560,6 +3738,8 @@ internal fun rememberLyricsTranslation(
         showingRomanization -> when {
             hangulRefining -> stringResource(Res.string.hangul_lyrics_refining)
             hangulNote == null -> stringResource(Res.string.lyrics_romanized)
+            hangulNote?.method == HangulLyrics.Method.Gemini && (hangulNote?.ruleLines ?: 0) > 0 ->
+                stringResource(Res.string.hangul_lyrics_by_gemini_mixed, (hangulNote?.ruleLines ?: 0).toString())
             hangulNote?.method == HangulLyrics.Method.Gemini -> stringResource(Res.string.hangul_lyrics_by_gemini)
             hangulNote?.geminiProblem != null -> stringResource(Res.string.hangul_lyrics_by_rules_stand_in)
             else -> stringResource(Res.string.hangul_lyrics_by_rules)

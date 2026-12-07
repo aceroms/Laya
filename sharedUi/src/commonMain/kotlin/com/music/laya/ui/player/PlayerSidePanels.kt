@@ -3,12 +3,14 @@ package com.music.laya.ui.player
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.music.laya.data.lyrics.HangulLyrics
 import com.music.laya.data.lyrics.LyricLine
 import com.music.laya.data.lyrics.LyricsSource
 import com.music.laya.data.model.Song
@@ -65,6 +67,10 @@ fun LyricsSidePanel(
         loadingText = lyricsLoadingText,
         haptics = haptics,
     )
+    // So a saved Hangul pronunciation can be listed by the song's name.
+    LaunchedEffect(song.videoId, song.title, song.artist) {
+        HangulLyrics.nameTrack(song.videoId, song.title, song.artist)
+    }
     // The provider drawer frosts this column, not the page beside it.
     val haze = remember { HazeState() }
     var showLyricsProviders by remember { mutableStateOf(false) }
@@ -109,6 +115,7 @@ fun LyricsSidePanel(
                     LyricsPanel(
                         lines = lyrics.orEmpty(),
                         subLines = lyricsTranslation.subLines,
+                        subLinesArePronunciation = lyricsTranslation.showingRomanization,
                         trackKey = song.videoId,
                         playhead = lyricsPlayhead,
                         looking = !lyricsUnavailable,

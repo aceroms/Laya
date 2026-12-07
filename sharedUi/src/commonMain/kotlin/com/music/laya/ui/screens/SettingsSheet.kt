@@ -44,6 +44,10 @@ import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.VerticalAlignCenter
+import androidx.compose.material.icons.rounded.FormatAlignCenter
+import androidx.compose.material.icons.rounded.FormatSize
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Download
@@ -143,6 +147,7 @@ import com.music.laya.data.NerdStats
 import com.music.laya.data.canvas.ArtistSignatureRepository
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.settings.OutputPcmMode
+import com.music.laya.data.settings.LyricsTapSeek
 import com.music.laya.data.settings.AutomixPerformanceMode
 import com.music.laya.data.settings.AudioQuality
 import com.music.laya.data.settings.DownloadQuality
@@ -268,6 +273,10 @@ fun SettingsScreen(
     val hangulLyrics by AppSettings.hangulLyrics.collectAsStateWithLifecycle()
     val hangulGeminiFirst by AppSettings.hangulGeminiFirst.collectAsStateWithLifecycle()
     val geminiApiKey by AppSettings.geminiApiKey.collectAsStateWithLifecycle()
+    val lyricsTapSeek by AppSettings.lyricsTapSeek.collectAsStateWithLifecycle()
+    val lyricsFocusCentered by AppSettings.lyricsFocusCentered.collectAsStateWithLifecycle()
+    val lyricsCentered by AppSettings.lyricsCentered.collectAsStateWithLifecycle()
+    val pronunciationLarge by AppSettings.pronunciationLarge.collectAsStateWithLifecycle()
     val lyricsSources by AppSettings.lyricsSources.collectAsStateWithLifecycle()
     val translationLanguage by AppSettings.translationLanguage.collectAsStateWithLifecycle()
     val retainedLyricsMode by AppSettings.retainedLyricsMode.collectAsStateWithLifecycle()
@@ -337,6 +346,7 @@ fun SettingsScreen(
     var confirmImport by remember { mutableStateOf(false) }
     var confirmClearSongCache by remember { mutableStateOf(false) }
     var confirmClearHangul by remember { mutableStateOf(false) }
+    var showHangulSaved by remember { mutableStateOf(false) }
     var hangulUsage by remember { mutableStateOf(HangulLyrics.Usage(0, 0)) }
     val hangulScope = rememberCoroutineScope()
     // Read when the page opens: songs are added while it is closed, from the player.
@@ -1299,6 +1309,65 @@ fun SettingsScreen(
                         onClick = { AppSettings.setLyricsBlur(!lyricsBlur) },
                     )
                 }
+                val tapSeekTitle = stringResource(Res.string.lyrics_tap_seek)
+                row(tapSeekTitle, "lyrics", "tap", "seek", "double") {
+                    SettingsRow(icon = Icons.Rounded.TouchApp, title = tapSeekTitle)
+                    SegmentedControl(
+                        options = listOf(
+                            stringResource(Res.string.lyrics_tap_seek_single),
+                            stringResource(Res.string.lyrics_tap_seek_double),
+                            stringResource(Res.string.lyrics_tap_seek_off),
+                        ),
+                        selectedIndex = LyricsTapSeek.entries.indexOf(lyricsTapSeek),
+                        onSelect = { AppSettings.setLyricsTapSeek(LyricsTapSeek.entries[it]) },
+                        modifier = Modifier.padding(start = ROW_INSET, end = ROW_INSET, bottom = 14.dp),
+                    )
+                }
+                val focusTitle = stringResource(Res.string.lyrics_focus_position)
+                row(focusTitle, "lyrics", "center", "middle", "position") {
+                    SettingsRow(icon = Icons.Rounded.VerticalAlignCenter, title = focusTitle)
+                    SegmentedControl(
+                        options = listOf(
+                            stringResource(Res.string.lyrics_focus_top),
+                            stringResource(Res.string.lyrics_focus_middle),
+                        ),
+                        selectedIndex = if (lyricsFocusCentered) 1 else 0,
+                        onSelect = { AppSettings.setLyricsFocusCentered(it == 1) },
+                        modifier = Modifier.padding(start = ROW_INSET, end = ROW_INSET, bottom = 14.dp),
+                    )
+                }
+                val alignTitle = stringResource(Res.string.lyrics_alignment)
+                row(alignTitle, "lyrics", "align", "center", "left") {
+                    SettingsRow(icon = Icons.Rounded.FormatAlignCenter, title = alignTitle)
+                    SegmentedControl(
+                        options = listOf(
+                            stringResource(Res.string.lyrics_align_left),
+                            stringResource(Res.string.lyrics_align_center),
+                        ),
+                        selectedIndex = if (lyricsCentered) 1 else 0,
+                        onSelect = { AppSettings.setLyricsCentered(it == 1) },
+                        modifier = Modifier.padding(start = ROW_INSET, end = ROW_INSET, bottom = 14.dp),
+                    )
+                }
+                val pronunciationLargeTitle = stringResource(Res.string.pronunciation_large)
+                row(pronunciationLargeTitle, "lyrics", "romanization", "pronunciation", "hangul", "size") {
+                    SettingsRow(
+                        icon = Icons.Rounded.FormatSize,
+                        title = pronunciationLargeTitle,
+                        subtitle = stringResource(Res.string.pronunciation_large_subtitle),
+                        trailing = {
+                            Switch(
+                                checked = pronunciationLarge,
+                                onCheckedChange = AppSettings::setPronunciationLarge,
+                                colors = SwitchDefaults.colors(
+                                    checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                    checkedBorderColor = MaterialTheme.colorScheme.primary,
+                                ),
+                            )
+                        },
+                        onClick = { AppSettings.setPronunciationLarge(!pronunciationLarge) },
+                    )
+                }
                 if (onLyricsSources != null) {
                     val lyricsSourcesTitle = stringResource(Res.string.lyrics_sources)
                     row(lyricsSourcesTitle, "lyrics", "lrclib", "musixmatch") {
@@ -1398,8 +1467,8 @@ fun SettingsScreen(
                                 onClick = onEditGeminiKey,
                             )
                         }
-                        val clearHangulTitle = stringResource(Res.string.hangul_lyrics_clear)
-                        row(clearHangulTitle, "hangul", "cache", "free space") {
+                        val clearHangulTitle = stringResource(Res.string.hangul_lyrics_saved_list)
+                        row(clearHangulTitle, "hangul", "cache", "free space", "delete", "saved") {
                             SettingsRow(
                                 icon = Icons.Rounded.DeleteSweep,
                                 title = clearHangulTitle,
@@ -1409,7 +1478,7 @@ fun SettingsScreen(
                                     hangulBytesLabel(hangulUsage.bytes),
                                 ),
                                 enabled = hangulUsage.songs > 0,
-                                onClick = { confirmClearHangul = true },
+                                onClick = { showHangulSaved = true },
                             )
                         }
                     }
@@ -2175,6 +2244,18 @@ fun SettingsScreen(
         }
     }
 
+    // The saved songs, to delete some or all of them. Delete all still asks
+    // first, below; a few picked by hand go at once.
+    if (showHangulSaved) {
+        HangulSavedDialog(
+            onDismiss = {
+                showHangulSaved = false
+                hangulScope.launch { hangulUsage = HangulLyrics.usage() }
+            },
+            onDeleteAll = { confirmClearHangul = true },
+        )
+    }
+
     if (confirmClearHangul) {
         AlertDialog(
             onDismissRequest = { confirmClearHangul = false },
@@ -2183,6 +2264,7 @@ fun SettingsScreen(
             confirmButton = {
                 TextButton(onClick = {
                     confirmClearHangul = false
+                    showHangulSaved = false
                     hangulScope.launch {
                         HangulLyrics.clear()
                         hangulUsage = HangulLyrics.usage()
@@ -3206,7 +3288,7 @@ fun SegmentedControl(
 private val SERVER_ONLINE_GREEN = Color(0xFF34C759)
 
 /** "12 KB", "1.4 MB": the space the saved Hangul pronunciations take. */
-private fun hangulBytesLabel(bytes: Long): String = when {
+internal fun hangulBytesLabel(bytes: Long): String = when {
     bytes < 1024 -> "$bytes B"
     bytes < 1024 * 1024 -> "${(bytes + 1023) / 1024} KB"
     else -> "${bytes / (1024 * 1024)}.${bytes % (1024 * 1024) * 10 / (1024 * 1024)} MB"

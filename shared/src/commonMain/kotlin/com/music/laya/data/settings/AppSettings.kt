@@ -82,6 +82,9 @@ enum class EqualizerMode {
 
 enum class LyricsDisplayMode { Original, Romanized, Translated }
 
+/** What a tap on a lyric line does: seek there on one tap, on two, or not at all. */
+enum class LyricsTapSeek { Single, Double, Off }
+
 /** Stable persisted ordering for each on-device music library. */
 enum class LocalMusicSort {
     TITLE_ASC,
@@ -519,6 +522,21 @@ object AppSettings {
 
     /** The listener's own Gemini API key for [hangulLyrics]; blank skips Gemini. */
     val geminiApiKey = MutableStateFlow("")
+
+    /** How a lyric line has to be tapped to seek to it. */
+    val lyricsTapSeek = MutableStateFlow(LyricsTapSeek.Double)
+
+    /**
+     * The line being sung held a little above the middle of the portrait
+     * lyrics, where the eye takes the middle to be, rather than at the top.
+     */
+    val lyricsFocusCentered = MutableStateFlow(true)
+
+    /** Lyric lines centred rather than set from the left; a duet keeps its two sides. */
+    val lyricsCentered = MutableStateFlow(true)
+
+    /** With a romanization on, it is drawn large and the original small above it. */
+    val pronunciationLarge = MutableStateFlow(false)
 
     /**
      * Plays a looping video behind the cover art on the player when one is
@@ -1044,6 +1062,12 @@ object AppSettings {
         hangulLyrics.value = prefs.getBoolean(KEY_HANGUL_LYRICS, false)
         hangulGeminiFirst.value = prefs.getBoolean(KEY_HANGUL_GEMINI_FIRST, false)
         geminiApiKey.value = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty()
+        lyricsTapSeek.value = LyricsTapSeek.entries
+            .firstOrNull { it.name == prefs.getString(KEY_LYRICS_TAP_SEEK, null) }
+            ?: LyricsTapSeek.Double
+        lyricsFocusCentered.value = prefs.getBoolean(KEY_LYRICS_FOCUS_CENTERED, true)
+        lyricsCentered.value = prefs.getBoolean(KEY_LYRICS_CENTERED, true)
+        pronunciationLarge.value = prefs.getBoolean(KEY_PRONUNCIATION_LARGE, false)
         _retainedLyricsMode.value = if (prefs.getBoolean(KEY_RETAIN_LYRICS_MODE, false)) {
             _retainedLyricsMode.value ?: LyricsDisplayMode.Original
         } else null
@@ -1590,6 +1614,26 @@ object AppSettings {
         val trimmed = value.trim()
         geminiApiKey.value = trimmed
         prefs.edit().putString(KEY_GEMINI_API_KEY, trimmed).apply()
+    }
+
+    fun setLyricsTapSeek(value: LyricsTapSeek) {
+        lyricsTapSeek.value = value
+        prefs.edit().putString(KEY_LYRICS_TAP_SEEK, value.name).apply()
+    }
+
+    fun setLyricsFocusCentered(value: Boolean) {
+        lyricsFocusCentered.value = value
+        prefs.edit().putBoolean(KEY_LYRICS_FOCUS_CENTERED, value).apply()
+    }
+
+    fun setLyricsCentered(value: Boolean) {
+        lyricsCentered.value = value
+        prefs.edit().putBoolean(KEY_LYRICS_CENTERED, value).apply()
+    }
+
+    fun setPronunciationLarge(value: Boolean) {
+        pronunciationLarge.value = value
+        prefs.edit().putBoolean(KEY_PRONUNCIATION_LARGE, value).apply()
     }
 
     fun setRetainLyricsMode(enabled: Boolean) {
@@ -2361,6 +2405,10 @@ object AppSettings {
     private const val KEY_TRANSLATION_LANGUAGE = "translation_language"
     private const val KEY_HANGUL_LYRICS = "hangul_lyrics"
     private const val KEY_HANGUL_GEMINI_FIRST = "hangul_gemini_first"
+    private const val KEY_LYRICS_TAP_SEEK = "lyrics_tap_seek"
+    private const val KEY_LYRICS_FOCUS_CENTERED = "lyrics_focus_centered"
+    private const val KEY_LYRICS_CENTERED = "lyrics_centered"
+    private const val KEY_PRONUNCIATION_LARGE = "pronunciation_large"
     private const val KEY_GEMINI_API_KEY = "gemini_api_key"
     private const val KEY_RETAIN_LYRICS_MODE = "retain_lyrics_mode"
     private const val KEY_ANIMATED_CANVAS = "animated_canvas"

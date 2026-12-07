@@ -24,6 +24,7 @@ import com.music.laya.data.settings.MixBlend
 import com.music.laya.data.settings.TransitionWindow
 import dev.chrisbanes.haze.HazeState
 import com.music.laya.data.settings.LyricsDisplayMode
+import com.music.laya.data.settings.LyricsTapSeek
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -365,6 +366,11 @@ interface PlayerSettingsSource {
     val versionAlignmentInProgress: StateFlow<Boolean>
     /** Romanization spelled in Hangul — see [HangulLyrics]. */
     val hangulLyrics: StateFlow<Boolean> get() = AppSettings.hangulLyrics
+    /** The lyric panel's tap, focus line, alignment and pronunciation size — settings, not per host. */
+    val lyricsTapSeek: StateFlow<LyricsTapSeek> get() = AppSettings.lyricsTapSeek
+    val lyricsFocusCentered: StateFlow<Boolean> get() = AppSettings.lyricsFocusCentered
+    val lyricsCentered: StateFlow<Boolean> get() = AppSettings.lyricsCentered
+    val pronunciationLarge: StateFlow<Boolean> get() = AppSettings.pronunciationLarge
     /** AutoMix's artwork transitions, both opt-in under AutoMix itself. */
     val autoMixArtwork: StateFlow<AutoMixArtworkPreferences> get() = AppSettings.autoMixArtwork
 

@@ -7,6 +7,7 @@ import com.music.laya.platform.HttpException
 import com.music.laya.platform.HttpRequest
 import com.music.laya.platform.HttpResponse
 import com.music.laya.platform.NetHttp
+import com.music.laya.platform.currentTimeMillis
 import com.music.laya.platform.ioDispatcher
 import com.music.laya.platform.sha256
 import kotlinx.coroutines.CoroutineScope
@@ -16,6 +17,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -73,12 +75,30 @@ object HangulLyrics {
      * first but [Method.Rule] answered instead — a stand-in worth remaking.
      * [geminiPending] marks the rules' version shown while Gemini, which came
      * first, is still writing its own: [refine] waits for that one.
+     * [ruleLines] counts the lines of a [Method.Gemini] version that Gemini
+     * did not write (a request that failed, a line it left unread) and the
+     * rules filled instead; remaking such a song asks Gemini for those alone.
      */
     data class Note(
         val method: Method,
         val geminiProblem: GeminiProblem?,
         val fromStore: Boolean,
         val geminiPending: Boolean = false,
+        val ruleLines: Int = 0,
+    )
+
+    /** One song's saved pronunciation, as the settings list shows it. */
+    data class SavedSong(
+        /** The file's name without extension; what [remove] takes. */
+        val id: String,
+        /** Null for one saved before titles were kept. */
+        val title: String?,
+        val artist: String?,
+        val savedAtMs: Long,
+        val method: Method,
+        val geminiProblem: GeminiProblem?,
+        val ruleLines: Int,
+        val bytes: Long,
     )
 
     sealed interface Result {
@@ -114,9 +134,9 @@ object HangulLyrics {
     // -latest alias (3.8) thinks at "medium" unless told otherwise, cannot go
     // below "low", and took over 30 seconds for one song even at "low".
     // 3.6 Flash takes "minimal"; 3.5 Flash-Lite thinks minimally by default
-    // and is the quickest. A model Google no longer serves, a setting it does
-    // not take, or one that has let a request time out moves on to the next
-    // for the rest of the run.
+    // and is the quickest. A model Google no longer serves or a setting it does
+    // not take moves on to the next for the rest of the run; one that has let
+    // a request time out, for the rest of that song.
     private val MODELS = listOf(
         GeminiModel("gemini-3.6-flash", "minimal"),
         GeminiModel("gemini-3.5-flash-lite", null),
@@ -124,8 +144,32 @@ object HangulLyrics {
         GeminiModel(LATEST_MODEL, null),
     )
 
+    // Where every song starts down [MODELS]: past a model Google does not
+    // serve, or a setting it does not take. A timeout moves only the song it
+    // happened in ([ModelStart]) — a busy hour used to leave every later song
+    // stuck on the slowest model until the app was restarted.
     @Volatile
     private var firstModel = 0
+
+    /** Where one song's requests start down [MODELS]; see [firstModel]. */
+    private class ModelStart(start: Int) {
+        @Volatile
+        var index = start
+    }
+
+    // A model that answers "busy" (503, and its 500/502/504 cousins) is
+    // usually free again within seconds, so it is asked again after these
+    // waits before the next model is tried.
+    private val BUSY_CODES = setOf(500, 502, 503, 504)
+    private val BUSY_RETRY_DELAYS_MS = listOf(2_000L, 5_000L)
+
+    // Which songs are which, so a saved pronunciation can be listed by name.
+    // Told by the player ([nameTrack]); only the latest few are kept.
+    private data class TrackName(val title: String, val artist: String)
+
+    @Volatile
+    private var trackNames: Map<String, TrackName> = emptyMap()
+    private const val MAX_TRACK_NAMES = 64
 
     // Small requests, a few at a time: one bad line count costs only its own
     // chunk, and a long song is not one long wait.
@@ -158,7 +202,43 @@ object HangulLyrics {
         val texts: List<String>,
         /** The rules' version, kept while Gemini writes its own; see [Note.geminiPending]. */
         val geminiPending: Boolean = false,
+        /** Slots of a [Method.Gemini] version that Gemini did not write; see [Note.ruleLines]. */
+        val ruleLines: List<Int> = emptyList(),
+        val title: String? = null,
+        val artist: String? = null,
+        /** When it was made; 0 in files from before this was kept (the file's own time is used). */
+        val savedAtMs: Long = 0L,
     )
+
+    private fun Saved.note(fromStore: Boolean) = Note(
+        method = method,
+        geminiProblem = geminiProblem,
+        fromStore = fromStore,
+        geminiPending = geminiPending,
+        ruleLines = ruleLines.size,
+    )
+
+    /** The player says which song [trackId] is, for the saved list's names. */
+    fun nameTrack(trackId: String, title: String, artist: String) {
+        if (trackId.isBlank() || title.isBlank()) return
+        val name = TrackName(title, artist)
+        val names = trackNames
+        if (names[trackId] == name) return
+        trackNames = (names - trackId + (trackId to name)).entries
+            .toList()
+            .takeLast(MAX_TRACK_NAMES)
+            .associate { it.key to it.value }
+    }
+
+    /** [saved] with this song's name and the time, keeping the name an earlier save had. */
+    private fun stamped(trackId: String, saved: Saved, previous: Saved? = null): Saved {
+        val name = trackNames[trackId]
+        return saved.copy(
+            title = name?.title ?: previous?.title,
+            artist = name?.artist ?: previous?.artist,
+            savedAtMs = currentTimeMillis(),
+        )
+    }
 
     /**
      * The Hangul pronunciation of [lines]: the saved one if there is one (and
@@ -186,15 +266,25 @@ object HangulLyrics {
         }
 
         val key = storeKey(trackId, slots)
+        val previous = read(key)?.takeIf { it.texts.size == slots.size }
         if (regenerate) {
-            delete(key)
-        } else {
-            read(key)?.takeIf { it.texts.size == slots.size }?.let { saved ->
-                return Result.Ready(
-                    LyricsTranslation.rebuild(lines, slots, saved.texts),
-                    Note(saved.method, saved.geminiProblem, fromStore = true),
-                )
+            // Mostly Gemini's already, with a few lines the rules filled in:
+            // only those go back to Gemini ([refine]), and the rest stays as
+            // it is on screen meanwhile. Anything else is made again whole.
+            if (previous != null && previous.method == Method.Gemini &&
+                previous.ruleLines.isNotEmpty() && geminiKey.isNotBlank()
+            ) {
+                val pending = previous.copy(geminiPending = true)
+                write(key, pending)
+                TrackLog.d(TAG, "asking Gemini again for the ${previous.ruleLines.size} line(s) the rules filled", about = trackId)
+                return Result.Ready(LyricsTranslation.rebuild(lines, slots, previous.texts), pending.note(fromStore = false))
             }
+            delete(key)
+        } else if (previous != null) {
+            return Result.Ready(
+                LyricsTranslation.rebuild(lines, slots, previous.texts),
+                previous.note(fromStore = true).copy(geminiPending = false),
+            )
         }
 
         val order = if (geminiFirst) listOf(Method.Gemini, Method.Rule) else listOf(Method.Rule, Method.Gemini)
@@ -215,7 +305,7 @@ object HangulLyrics {
         // Only when the rules have nothing does the listener wait for Gemini.
         if (geminiFirst && geminiKey.isNotBlank()) {
             rule()?.let { texts ->
-                write(key, Saved(method = Method.Rule, texts = texts, geminiPending = true))
+                write(key, stamped(trackId, Saved(method = Method.Rule, texts = texts, geminiPending = true), previous))
                 return Result.Ready(
                     LyricsTranslation.rebuild(lines, slots, texts),
                     Note(Method.Rule, geminiProblem = null, fromStore = false, geminiPending = true),
@@ -223,13 +313,16 @@ object HangulLyrics {
             }
         }
         for (method in order) {
+            // Gemini's lines that the rules stood in for; see [Note.ruleLines].
+            var ruleLines = emptyList<Int>()
             val texts = when (method) {
                 Method.Rule -> rule()
                 Method.Gemini -> when (val answer = byGemini(trackId, geminiKey, slots, wanted)) {
                     is GeminiAnswer.Texts -> if (answer.unfinished.isEmpty()) {
                         answer.texts
                     } else {
-                        // A line or two still in kana or kanji does not throw the rest away.
+                        // A line or two still in kana or kanji, or a request
+                        // that failed, does not throw the rest away.
                         val fill = rule()
                         TrackLog.d(
                             TAG,
@@ -237,6 +330,7 @@ object HangulLyrics {
                                 if (fill != null) "the rules filled them" else "kept as Gemini wrote them",
                             about = trackId,
                         )
+                        ruleLines = answer.unfinished.sorted()
                         answer.texts.mapIndexed { index, text ->
                             if (fill != null && index in answer.unfinished) fill[index] else text
                         }
@@ -248,11 +342,13 @@ object HangulLyrics {
                 }
             } ?: continue
             val standIn = problem.takeIf { method == Method.Rule && geminiFirst }
-            write(key, Saved(method = method, geminiProblem = standIn, texts = texts))
-            return Result.Ready(
-                LyricsTranslation.rebuild(lines, slots, texts),
-                Note(method, standIn, fromStore = false),
+            val saved = stamped(
+                trackId,
+                Saved(method = method, geminiProblem = standIn, texts = texts, ruleLines = ruleLines),
+                previous,
             )
+            write(key, saved)
+            return Result.Ready(LyricsTranslation.rebuild(lines, slots, texts), saved.note(fromStore = false))
         }
         return Result.Unavailable(problem)
     }
@@ -262,10 +358,7 @@ object HangulLyrics {
         val slots = LyricsTranslation.flatten(lines)
         if (slots.none { HangulPronunciation.needsHangul(it.text) }) return null
         val saved = read(storeKey(trackId, slots))?.takeIf { it.texts.size == slots.size } ?: return null
-        return Result.Ready(
-            LyricsTranslation.rebuild(lines, slots, saved.texts),
-            Note(saved.method, saved.geminiProblem, fromStore = true, geminiPending = saved.geminiPending),
-        )
+        return Result.Ready(LyricsTranslation.rebuild(lines, slots, saved.texts), saved.note(fromStore = true))
     }
 
     // Gemini's versions being written, one per song and lyric sheet. They run
@@ -305,20 +398,56 @@ object HangulLyrics {
         key: String,
         geminiKey: String,
     ): Result {
-        val rules = read(key)?.takeIf { it.texts.size == slots.size && it.method == Method.Rule }?.texts
-        return when (val answer = byGemini(trackId, geminiKey, slots, wanted)) {
+        val previous = read(key)?.takeIf { it.texts.size == slots.size }
+        // Gemini's version with a few lines the rules filled in: only those
+        // are asked again, and the rest of it is kept.
+        val partial = previous != null && previous.method == Method.Gemini && previous.ruleLines.isNotEmpty()
+        // What a line Gemini leaves unread falls back to: the rules' version,
+        // or in a partial remake the version already saved.
+        val base = previous?.takeIf { partial || it.method == Method.Rule }?.texts
+        val ask = if (partial) wanted.filter { it in previous!!.ruleLines } else wanted
+        if (ask.isEmpty() && previous != null) {
+            val done = previous.copy(geminiPending = false, ruleLines = emptyList())
+            write(key, done)
+            return Result.Ready(LyricsTranslation.rebuild(lines, slots, done.texts), done.note(fromStore = false))
+        }
+        return when (val answer = byGemini(trackId, geminiKey, slots, ask)) {
             is GeminiAnswer.Texts -> {
-                val texts = if (answer.unfinished.isEmpty() || rules == null) {
-                    answer.texts
-                } else {
-                    TrackLog.d(TAG, "Gemini left ${answer.unfinished.size} line(s) unread; the rules filled them", about = trackId)
-                    answer.texts.mapIndexed { index, text -> if (index in answer.unfinished) rules[index] else text }
+                val asked = ask.toSet()
+                val unfinished = answer.unfinished
+                if (unfinished.isNotEmpty()) {
+                    TrackLog.d(
+                        TAG,
+                        "Gemini left ${unfinished.size} line(s) unread; " +
+                            if (base != null) "the rules filled them" else "kept as Gemini wrote them",
+                        about = trackId,
+                    )
                 }
-                write(key, Saved(method = Method.Gemini, texts = texts))
-                Result.Ready(LyricsTranslation.rebuild(lines, slots, texts), Note(Method.Gemini, null, fromStore = false))
+                val texts = slots.indices.map { index ->
+                    when {
+                        index in unfinished -> base?.get(index) ?: answer.texts[index]
+                        index in asked -> answer.texts[index]
+                        partial -> base!![index]
+                        else -> answer.texts[index]
+                    }
+                }
+                val saved = stamped(
+                    trackId,
+                    Saved(method = Method.Gemini, texts = texts, ruleLines = unfinished.sorted()),
+                    previous,
+                )
+                write(key, saved)
+                Result.Ready(LyricsTranslation.rebuild(lines, slots, texts), saved.note(fromStore = false))
             }
             is GeminiAnswer.Problem -> {
-                rules?.let { write(key, Saved(method = Method.Rule, geminiProblem = answer.problem, texts = it)) }
+                when {
+                    // Nothing new from Gemini: the song stays as it was.
+                    partial -> write(key, previous!!.copy(geminiPending = false))
+                    base != null -> write(
+                        key,
+                        stamped(trackId, Saved(method = Method.Rule, geminiProblem = answer.problem, texts = base), previous),
+                    )
+                }
                 Result.Unavailable(answer.problem)
             }
         }
@@ -398,26 +527,44 @@ object HangulLyrics {
         if (key.isBlank()) return GeminiAnswer.Problem(GeminiProblem.NoKey)
         val started = MonotonicClock.nowMs()
         val chunks = wanted.chunked(MAX_LINES_PER_REQUEST)
+        if (chunks.isEmpty()) return GeminiAnswer.Texts(slots.map { it.text })
         val gate = Semaphore(PARALLEL_REQUESTS)
+        val start = ModelStart(firstModel)
         val answers = coroutineScope {
             chunks.map { chunk ->
-                async { gate.withPermit { askGemini(trackId, key.trim(), chunk.map { slots[it].text }) } }
+                async { gate.withPermit { askGemini(trackId, key.trim(), chunk.map { slots[it].text }, start) } }
             }.awaitAll()
         }
         val elapsed = MonotonicClock.nowMs() - started
-        answers.firstNotNullOfOrNull { it as? GeminiAnswer.Problem }?.let { failed ->
-            TrackLog.w(TAG, "Gemini gave up: ${failed.problem} after ${elapsed}ms", about = trackId)
-            return failed
+        val failed = answers.filterIsInstance<GeminiAnswer.Problem>()
+        // Every request failed: nothing of Gemini's to keep.
+        if (failed.size == chunks.size) {
+            TrackLog.w(TAG, "Gemini gave up: ${failed.first().problem} after ${elapsed}ms", about = trackId)
+            return failed.first()
         }
+        // Some did: what came back is kept, and the lines of the requests that
+        // failed are left for the rules like any line Gemini left unread.
         val texts = slots.map { it.text }.toMutableList()
         val unfinished = LinkedHashSet<Int>()
         chunks.forEachIndexed { c, chunk ->
-            val answer = answers[c] as GeminiAnswer.Texts
+            val answer = answers[c] as? GeminiAnswer.Texts
+            if (answer == null) {
+                unfinished += chunk
+                return@forEachIndexed
+            }
             chunk.forEachIndexed { n, index ->
                 val text = answer.texts[n]
                 if (text.isBlank() || HangulPronunciation.needsHangul(text)) unfinished += index
                 texts[index] = text
             }
+        }
+        if (failed.isNotEmpty()) {
+            TrackLog.w(
+                TAG,
+                "Gemini: ${failed.size} of ${chunks.size} request(s) failed (${failed.first().problem}); " +
+                    "kept the other ${chunks.size - failed.size}",
+                about = trackId,
+            )
         }
         TrackLog.d(
             TAG,
@@ -478,19 +625,21 @@ object HangulLyrics {
 
     /**
      * One chunk of lines, answered with one text per line, in order. Goes
-     * down [MODELS] from [firstModel]: a model Google does not serve (404) or
-     * a setting it does not take (400) is skipped for the rest of the run;
-     * one that is busy or out of quota for the moment (429, 5xx) only for
-     * this chunk. A timeout (for the run) or an unusable answer (for this
-     * chunk) moves on too, [MAX_MISSES_PER_CHUNK] times at most; any other
-     * failure to connect ends it, as another model is behind the same
-     * connection.
+     * down [MODELS] from where this song starts ([start]): a model Google does
+     * not serve (404) or a setting it does not take (400) is skipped for the
+     * rest of the run; one that is busy (5xx) is asked again after
+     * [BUSY_RETRY_DELAYS_MS] and then skipped for this chunk, as is one out
+     * of quota for the moment (429). A timeout (for the rest of this song) or
+     * an unusable answer (for this chunk) moves on too, [MAX_MISSES_PER_CHUNK]
+     * times at most; any other failure to connect ends it, as another model
+     * is behind the same connection.
      */
-    private suspend fun askGemini(trackId: String, key: String, lines: List<String>): GeminiAnswer {
+    private suspend fun askGemini(trackId: String, key: String, lines: List<String>, start: ModelStart): GeminiAnswer {
         val started = MonotonicClock.nowMs()
         var lastProblem = GeminiProblem.Failed
         var misses = 0
-        var index = firstModel
+        var busyRetries = 0
+        var index = maxOf(firstModel, start.index)
         while (index < MODELS.size) {
             val model = MODELS[index]
             val asked = MonotonicClock.nowMs()
@@ -504,8 +653,9 @@ object HangulLyrics {
                 if (!timedOut || ++misses >= MAX_MISSES_PER_CHUNK || index == MODELS.lastIndex) {
                     return GeminiAnswer.Problem(GeminiProblem.Failed)
                 }
-                firstModel = minOf(MODELS.lastIndex, maxOf(firstModel, index + 1))
+                start.index = minOf(MODELS.lastIndex, maxOf(start.index, index + 1))
                 index++
+                busyRetries = 0
                 continue
             }
             val problem = problemOf(response)
@@ -515,9 +665,17 @@ object HangulLyrics {
                 if (!unusable || ++misses >= MAX_MISSES_PER_CHUNK || index == MODELS.lastIndex) return answer
                 TrackLog.d(TAG, "Gemini: asking the next model for this chunk", about = trackId)
                 index++
+                busyRetries = 0
                 continue
             }
             val why = "HTTP ${response.code} ${errorSummary(response)}"
+            // Busy for the moment: the same model again, after a pause.
+            if (response.code in BUSY_CODES && busyRetries < BUSY_RETRY_DELAYS_MS.size) {
+                val wait = BUSY_RETRY_DELAYS_MS[busyRetries++]
+                TrackLog.d(TAG, "Gemini ${model.name}: $why; asking it again in ${wait}ms", about = trackId)
+                delay(wait)
+                continue
+            }
             val skipForRun = response.code == 404 ||
                 (response.code == 400 && problem != GeminiProblem.KeyRejected) ||
                 // A free key gets no requests at all for some models.
@@ -532,6 +690,7 @@ object HangulLyrics {
             if (skipForRun) firstModel = minOf(MODELS.lastIndex, maxOf(firstModel, index + 1))
             lastProblem = problem
             index++
+            busyRetries = 0
         }
         TrackLog.w(TAG, "Gemini: every model refused ($lastProblem) after ${MonotonicClock.nowMs() - started}ms", about = trackId)
         return GeminiAnswer.Problem(lastProblem)
@@ -693,6 +852,42 @@ object HangulLyrics {
             val directory = storeDir?.takeIf { fs.exists(it) } ?: return@withLock Usage(0, 0)
             val files = runCatching { fs.list(directory).filter { it.name.endsWith(".json.gz") } }.getOrDefault(emptyList())
             Usage(files.size, files.sumOf { fs.metadataOrNull(it)?.size ?: 0L })
+        }
+    }
+
+    /** Every saved song, newest first. */
+    suspend fun list(): List<SavedSong> = withContext(ioDispatcher) {
+        storeMutex.withLock {
+            val directory = storeDir?.takeIf { fs.exists(it) } ?: return@withLock emptyList<SavedSong>()
+            val files = runCatching { fs.list(directory).filter { it.name.endsWith(".json.gz") } }.getOrDefault(emptyList())
+            files.map { file ->
+                // One that cannot be read is still listed, so it can be removed.
+                val saved = runCatching {
+                    GzipSource(fs.source(file)).buffer().use { json.decodeFromString<Saved>(it.readUtf8()) }
+                }.getOrNull()
+                val metadata = fs.metadataOrNull(file)
+                SavedSong(
+                    id = file.name.removeSuffix(".json.gz"),
+                    title = saved?.title,
+                    artist = saved?.artist,
+                    savedAtMs = saved?.savedAtMs?.takeIf { it > 0L } ?: metadata?.lastModifiedAtMillis ?: 0L,
+                    method = saved?.method ?: Method.Rule,
+                    geminiProblem = saved?.geminiProblem,
+                    ruleLines = saved?.ruleLines?.size ?: 0,
+                    bytes = metadata?.size ?: 0L,
+                )
+            }.sortedByDescending { it.savedAtMs }
+        }
+    }
+
+    /** Forgets the saved songs [ids] name ([SavedSong.id]). */
+    suspend fun remove(ids: Collection<String>) {
+        withContext(ioDispatcher) {
+            storeMutex.withLock {
+                val directory = storeDir ?: return@withLock
+                ids.filter { id -> id.isNotEmpty() && id.all { it in '0'..'9' || it in 'a'..'f' } }
+                    .forEach { id -> runCatching { fs.delete(directory / "$id.json.gz") } }
+            }
         }
     }
 
